@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { canStaffHandleCourse } from "../_lib/staff-eligibility";
 import { isWithinShift, hhmm } from "../_lib/shift-hours";
+import { dbTimeIso, toJstDate } from "../_lib/db-time";
 import { NewIntakeButton, IntakeCustomerSection, IntakeCardMark, intakeLabelFor } from "./IntakePanels";
 
 const SUPABASE_URL = "https://pbjekdzmvjqhqbbrzbfk.supabase.co";
@@ -3975,7 +3976,7 @@ const handleAdminQrInput = async (value) => {
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 12, marginBottom: 24 }}>
               {[
-                { label: "予約番号", value: selectedBooking.booking_number + "　" + new Date(selectedBooking.created_at).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) + " 予約" },
+                { label: "予約番号", value: selectedBooking.booking_number + "　" + new Date(dbTimeIso(selectedBooking.created_at)).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) + " 予約" },
                 { label: "日時", value: `${selectedBooking.booking_date} ${selectedBooking.booking_time}` },
                 { label: "コース", value: selectedBooking.course_name },
                 { label: "担当", value: selectedBooking.staff_name },
@@ -4938,7 +4939,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                     <div key={n.id} onClick={async () => { if (!n.is_read) { await fetch(`${SUPABASE_URL}/rest/v1/admin_notifications?id=eq.${n.id}`, { method: "PATCH", headers, body: JSON.stringify({ is_read: true }) }); fetchAdminNotifications(); } }} style={{ padding: "12px 16px", borderBottom: "1px solid #f9f6f2", background: n.is_read ? "white" : "#f0f8f4", cursor: "pointer" }}>
                       <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 2 }}>
                         <span style={{ fontSize: 12, fontWeight: 700, color: n.type === "cancel" ? "#e07070" : n.type === "booking_change" ? "#e0a040" : "#5a9e7a" }}>{n.type === "cancel" ? "❌ キャンセル" : n.type === "booking_change" ? "🔄 予約変更" : "✅ 新規予約"}</span>
-                        <span style={{ fontSize: 11, color: "#aaa" }}>{new Date(n.created_at).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span>
+                        <span style={{ fontSize: 11, color: "#aaa" }}>{new Date(dbTimeIso(n.created_at)).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span>
                         {!n.is_read && <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#3b82f6", display: "inline-block", marginLeft: "auto", flexShrink: 0 }} />}
                       </div>
                       <div onClick={n.customer_id ? () => { setCustomerTickets([]); setTab("customers"); fetchCustomerDetail(n.customer_id); fetchCustomerTickets(n.customer_id); fetchCustomerHistory(n.customer_id); } : undefined} style={{ fontSize: 12, color: n.customer_id ? "#5a9e7a" : "#555", cursor: n.customer_id ? "pointer" : "default", textDecoration: n.customer_id ? "underline" : "none" }}>{n.body}</div>
@@ -5003,7 +5004,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                         <div key={m.id} style={{ display: "flex", justifyContent: m.direction === "outbound" ? "flex-end" : "flex-start" }}>
                           <div style={{ maxWidth: "70%", padding: "10px 14px", borderRadius: m.direction === "outbound" ? "16px 16px 4px 16px" : "16px 16px 16px 4px", background: m.direction === "outbound" ? "#5a9e7a" : "#f0e8d8", color: m.direction === "outbound" ? "white" : "#3a5a3a", fontSize: 13 }}>
                             {m.message}
-                            <div style={{ fontSize: 10, opacity: 0.7, marginTop: 4, textAlign: "right" }}>{new Date(m.created_at).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</div>
+                            <div style={{ fontSize: 10, opacity: 0.7, marginTop: 4, textAlign: "right" }}>{new Date(dbTimeIso(m.created_at)).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</div>
                           </div>
                         </div>
                       ))}
@@ -6663,7 +6664,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                         <div key={n.id} style={{ padding: "12px 16px", background: "#f9f6f2", borderRadius: 12 }}>
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
                             <div style={{ fontSize: 13, fontWeight: 700, color: "#3a5a3a" }}>{n.type === "booking_change" ? "🔄 予約変更" : n.type === "new_booking" ? "🆕 新規予約" : n.title}</div>
-                            <div style={{ fontSize: 10, color: "#aaa" }}>{new Date(n.created_at).toLocaleDateString("ja-JP", { timeZone: "Asia/Tokyo" })}</div>
+                            <div style={{ fontSize: 10, color: "#aaa" }}>{new Date(dbTimeIso(n.created_at)).toLocaleDateString("ja-JP", { timeZone: "Asia/Tokyo" })}</div>
                           </div>
                           <div onClick={n.customer_id ? () => { setCustomerTickets([]); setTab("customers"); fetchCustomerDetail(n.customer_id); fetchCustomerTickets(n.customer_id); fetchCustomerHistory(n.customer_id); } : undefined} style={{ fontSize: 12, color: n.customer_id ? "#5a9e7a" : "#888", cursor: n.customer_id ? "pointer" : "default", textDecoration: n.customer_id ? "underline" : "none", marginBottom: 4 }}>{n.body?.slice(0, 50)}{n.body?.length > 50 ? "..." : ""}</div>
                           <div style={{ fontSize: 11, color: "#aaa" }}>送信方法: {n.sent_via || "-"}</div>
@@ -7061,7 +7062,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                           <td style={{ padding: "12px 16px", fontSize: 13, color: "#3a5a3a" }}>{c.email}</td>
                           <td style={{ padding: "12px 16px", fontSize: 13, color: c.line_user_id ? "#5a9e7a" : "#ccc" }}>{c.line_user_id ? "✓ 連携済" : "未連携"}</td>
                           {/* 登録日（customers.created_at）。日本時間の日付で YYYY/MM/DD */}
-                          <td style={{ padding: "12px 16px", fontSize: 13, color: "#3a5a3a", whiteSpace: "nowrap" }}>{c.created_at ? new Date(c.created_at).toLocaleDateString("ja-JP", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit" }) : ""}</td>
+                          <td style={{ padding: "12px 16px", fontSize: 13, color: "#3a5a3a", whiteSpace: "nowrap" }}>{toJstDate(c.created_at)}</td>
                           <td style={{ padding: "8px 16px", fontSize: 12, color: "#3a5a3a" }} onClick={e => e.stopPropagation()}>
                             <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
                               {/* 枚数編集の初期値は本人名義の枚数（そのまま保存しても枚数が変わらないように）。共有の合計は modal に表示する */}
