@@ -327,6 +327,8 @@ function AppInner({ entry = "src" }) {
   //     案内とボタン自体は、LINEで登録された方（signupResult.lineLinked）には必ず出す
   const [signupResult, setSignupResult] = useState(null);
   const [signupBusy, setSignupBusy] = useState(false);
+  // /first のお客様情報の送信中（日時を選んだあとに登録するので、二度押しで register を二重に送らない）
+  const [firstRegisterBusy, setFirstRegisterBusy] = useState(false);
   const [signupCode, setSignupCode] = useState("");
   const [signupLoggedIn, setSignupLoggedIn] = useState(false);
   const [signupLineError, setSignupLineError] = useState("");
@@ -736,6 +738,10 @@ function AppInner({ entry = "src" }) {
       window.scrollTo(0, 0);
       return;
     }
+    // /first では、お客様情報（register）より先にメニューと日時（booking）を選んでいただく。
+    // 顧客はまだいないので、日時を選んだあと（スタッフ・日時の「次へ」）でお客様情報へ進み、
+    // そこで booking-form/register を呼んでから確認画面（booking-create）へ進む。/src は今までどおり
+    if (isFirst && next === "register") next = "booking";
     if (isFirst && !termsAgreement) {
       setTermsNext(next);
       setScreen("terms");
@@ -868,6 +874,8 @@ function AppInner({ entry = "src" }) {
     customerMatchRef.current = r.data.existed
       ? { source: "register_tel", has_tel: true, hits: 1 }
       : { source: "register_new", has_tel: true, hits: 0 };
+    // /first はメニューと日時を選び終えてからここに来るので、選んだ内容のまま確認画面へ進む（確定で booking-create）
+    if (isFirst && step === 2 && date && time) { setStep(3); window.scrollTo(0, 0); }
     setScreen("booking");
   };
 
@@ -1678,6 +1686,21 @@ function AppInner({ entry = "src" }) {
               }} disabled={signupBusy} style={{ width: "100%", padding: "16px", borderRadius: 14, border: "none", background: signupBusy ? "#aaa" : GREEN, color: "white", fontSize: 16, fontWeight: 700, cursor: signupBusy ? "not-allowed" : "pointer" }}>
                 {signupBusy ? "登録中..." : "登録する"}
               </button>
+            ) : isFirst ? (
+              // /first：選んだメニューと日時はそのまま。戻るとスタッフ・日時の画面に、選んだ日時を残したまま戻る
+              <div style={{ display: "flex", gap: 12 }}>
+                <button onClick={() => { if (firstRegisterBusy) return; setError(""); setScreen("booking"); window.scrollTo(0, 0); }} disabled={firstRegisterBusy}
+                  style={{ flex: 1, padding: "16px", borderRadius: 14, border: "2px solid " + GREEN + "40", background: "white", color: GREEN, fontSize: 15, fontWeight: 700, cursor: firstRegisterBusy ? "not-allowed" : "pointer" }}>
+                  ← 戻る
+                </button>
+                <button onClick={async () => {
+                  if (firstRegisterBusy) return;
+                  setFirstRegisterBusy(true);
+                  try { await handleRegisterSubmit(); } finally { setFirstRegisterBusy(false); }
+                }} disabled={firstRegisterBusy} style={{ flex: 2, padding: "16px", borderRadius: 14, border: "none", background: firstRegisterBusy ? "#aaa" : GREEN, color: "white", fontSize: 16, fontWeight: 700, cursor: firstRegisterBusy ? "not-allowed" : "pointer" }}>
+                  {firstRegisterBusy ? "確認中..." : "次へ → 予約内容の確認"}
+                </button>
+              </div>
             ) : (
             <button onClick={handleRegisterSubmit} style={{ width: "100%", padding: "16px", borderRadius: 14, border: "none", background: GREEN, color: "white", fontSize: 16, fontWeight: 700, cursor: "pointer" }}>
               次へ → 予約内容を選ぶ
@@ -2127,7 +2150,8 @@ function AppInner({ entry = "src" }) {
           <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "rgba(255,255,255,0.95)", backdropFilter: "blur(12px)", borderTop: "3px solid " + GREEN + "20", padding: "12px 16px", paddingBottom: "calc(12px + env(safe-area-inset-bottom))" }}>
             <div style={{ maxWidth: 640, margin: "0 auto", display: "flex", gap: 12 }}>
               {step > 0 && <button onClick={() => { setStep(step - 1); setDate(null); setTime(null); if (step === 1) { setCourseCategory(null); setCourseVisitType(null); setCourse(null); } }} style={{ flex: 1, padding: "14px", borderRadius: 14, border: "2px solid " + GREEN + "40", background: "white", color: GREEN, fontSize: 15, fontWeight: 700, cursor: "pointer" }}>← 戻る</button>}
-              <button onClick={() => { if (canNext()) { if (step < 2) { setDate(null); setTime(null); } setStep(step + 1); } }} style={{ flex: 2, padding: "14px", borderRadius: 14, border: "none", background: canNext() ? GREEN : "#e8ddd0", color: canNext() ? "white" : "#bbb", fontSize: 15, fontWeight: 700, cursor: canNext() ? "pointer" : "not-allowed" }}>次へ →</button>
+              {/* /first で顧客がまだいない方は、日時を選んだあとにお客様情報へ（step は 2 のまま。戻ったときに選んだ日時を残すため） */}
+              <button onClick={() => { if (canNext()) { if (isFirst && step === 2 && !existingCustomer) { setError(""); setScreen("register"); window.scrollTo(0, 0); return; } if (step < 2) { setDate(null); setTime(null); } setStep(step + 1); } }} style={{ flex: 2, padding: "14px", borderRadius: 14, border: "none", background: canNext() ? GREEN : "#e8ddd0", color: canNext() ? "white" : "#bbb", fontSize: 15, fontWeight: 700, cursor: canNext() ? "pointer" : "not-allowed" }}>次へ →</button>
             </div>
           </div>
         )}
