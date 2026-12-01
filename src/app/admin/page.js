@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { canStaffHandleCourse } from "../_lib/staff-eligibility";
 import { isWithinShift, hhmm } from "../_lib/shift-hours";
+import { dbTimeIso, toJstDate } from "../_lib/db-time";
 import { NewIntakeButton, IntakeCustomerSection, IntakeCardMark, intakeLabelFor } from "./IntakePanels";
 
 const SUPABASE_URL = "https://pbjekdzmvjqhqbbrzbfk.supabase.co";
@@ -254,6 +255,9 @@ export default function AdminPage() {
   const [customerListSearch, setCustomerListSearch] = useState("");
   const [customerSortKey, setCustomerSortKey] = useState("customer_number");
   const [customerSortOrder, setCustomerSortOrder] = useState("asc");
+  // 顧客一覧を「未来院（顧客番号なし）」の方だけに絞る。顧客番号は受付（チェックイン）で付くため、
+  // /first・/signup から登録して、まだ来院していない方は番号が空のまま
+  const [showUnnumberedOnly, setShowUnnumberedOnly] = useState(false);
   const [duplicates, setDuplicates] = useState([]);
   const [showDuplicates, setShowDuplicates] = useState(false);
   const [mergeTarget, setMergeTarget] = useState(null);
@@ -3972,7 +3976,7 @@ const handleAdminQrInput = async (value) => {
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 12, marginBottom: 24 }}>
               {[
-                { label: "予約番号", value: selectedBooking.booking_number + "　" + new Date(selectedBooking.created_at).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) + " 予約" },
+                { label: "予約番号", value: selectedBooking.booking_number + "　" + new Date(dbTimeIso(selectedBooking.created_at)).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) + " 予約" },
                 { label: "日時", value: `${selectedBooking.booking_date} ${selectedBooking.booking_time}` },
                 { label: "コース", value: selectedBooking.course_name },
                 { label: "担当", value: selectedBooking.staff_name },
@@ -4935,7 +4939,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                     <div key={n.id} onClick={async () => { if (!n.is_read) { await fetch(`${SUPABASE_URL}/rest/v1/admin_notifications?id=eq.${n.id}`, { method: "PATCH", headers, body: JSON.stringify({ is_read: true }) }); fetchAdminNotifications(); } }} style={{ padding: "12px 16px", borderBottom: "1px solid #f9f6f2", background: n.is_read ? "white" : "#f0f8f4", cursor: "pointer" }}>
                       <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 2 }}>
                         <span style={{ fontSize: 12, fontWeight: 700, color: n.type === "cancel" ? "#e07070" : n.type === "booking_change" ? "#e0a040" : "#5a9e7a" }}>{n.type === "cancel" ? "❌ キャンセル" : n.type === "booking_change" ? "🔄 予約変更" : "✅ 新規予約"}</span>
-                        <span style={{ fontSize: 11, color: "#aaa" }}>{new Date(n.created_at).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span>
+                        <span style={{ fontSize: 11, color: "#aaa" }}>{new Date(dbTimeIso(n.created_at)).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span>
                         {!n.is_read && <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#3b82f6", display: "inline-block", marginLeft: "auto", flexShrink: 0 }} />}
                       </div>
                       <div onClick={n.customer_id ? () => { setCustomerTickets([]); setTab("customers"); fetchCustomerDetail(n.customer_id); fetchCustomerTickets(n.customer_id); fetchCustomerHistory(n.customer_id); } : undefined} style={{ fontSize: 12, color: n.customer_id ? "#5a9e7a" : "#555", cursor: n.customer_id ? "pointer" : "default", textDecoration: n.customer_id ? "underline" : "none" }}>{n.body}</div>
@@ -5000,7 +5004,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                         <div key={m.id} style={{ display: "flex", justifyContent: m.direction === "outbound" ? "flex-end" : "flex-start" }}>
                           <div style={{ maxWidth: "70%", padding: "10px 14px", borderRadius: m.direction === "outbound" ? "16px 16px 4px 16px" : "16px 16px 16px 4px", background: m.direction === "outbound" ? "#5a9e7a" : "#f0e8d8", color: m.direction === "outbound" ? "white" : "#3a5a3a", fontSize: 13 }}>
                             {m.message}
-                            <div style={{ fontSize: 10, opacity: 0.7, marginTop: 4, textAlign: "right" }}>{new Date(m.created_at).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</div>
+                            <div style={{ fontSize: 10, opacity: 0.7, marginTop: 4, textAlign: "right" }}>{new Date(dbTimeIso(m.created_at)).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</div>
                           </div>
                         </div>
                       ))}
@@ -6660,7 +6664,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                         <div key={n.id} style={{ padding: "12px 16px", background: "#f9f6f2", borderRadius: 12 }}>
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
                             <div style={{ fontSize: 13, fontWeight: 700, color: "#3a5a3a" }}>{n.type === "booking_change" ? "🔄 予約変更" : n.type === "new_booking" ? "🆕 新規予約" : n.title}</div>
-                            <div style={{ fontSize: 10, color: "#aaa" }}>{new Date(n.created_at).toLocaleDateString("ja-JP", { timeZone: "Asia/Tokyo" })}</div>
+                            <div style={{ fontSize: 10, color: "#aaa" }}>{new Date(dbTimeIso(n.created_at)).toLocaleDateString("ja-JP", { timeZone: "Asia/Tokyo" })}</div>
                           </div>
                           <div onClick={n.customer_id ? () => { setCustomerTickets([]); setTab("customers"); fetchCustomerDetail(n.customer_id); fetchCustomerTickets(n.customer_id); fetchCustomerHistory(n.customer_id); } : undefined} style={{ fontSize: 12, color: n.customer_id ? "#5a9e7a" : "#888", cursor: n.customer_id ? "pointer" : "default", textDecoration: n.customer_id ? "underline" : "none", marginBottom: 4 }}>{n.body?.slice(0, 50)}{n.body?.length > 50 ? "..." : ""}</div>
                           <div style={{ fontSize: 11, color: "#aaa" }}>送信方法: {n.sent_via || "-"}</div>
@@ -6972,6 +6976,10 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                 }} />
                 非表示顧客を表示
               </label>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "#888", cursor: "pointer" }}>
+                <input type="checkbox" checked={showUnnumberedOnly} onChange={e => setShowUnnumberedOnly(e.target.checked)} />
+                未来院（顧客番号なし）だけ表示
+              </label>
               <button onClick={findDuplicates} style={{ padding: "8px 16px", borderRadius: 10, border: "2px solid #e07070", background: "white", color: "#e07070", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>🔍 重複検出</button>
               <button onClick={openNewCustomerForm} style={{ padding: "8px 16px", borderRadius: 10, border: "none", background: "linear-gradient(135deg, #5a9e7a, #3a7a5a)", color: "white", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>＋ 新規顧客を登録</button>
               <NewIntakeButton storeId={currentStore?.id} password={password} setPassword={setPassword} />
@@ -7022,14 +7030,18 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                 <table style={{ width: "100%", borderCollapse: "collapse" }}>
                   <thead>
                     <tr style={{ background: "#f5f5f5" }}>
-                      {["顧客番号","氏名","電話番号","メール","LINE","保有金券"].map(h => (
+                      {["顧客番号","氏名","電話番号","メール","LINE","登録日","保有金券"].map(h => (
                         <th key={h} style={{ padding: "12px 16px", textAlign: "left", fontSize: 12, fontWeight: 700, color: "#7a9a7a" }}>{h}</th>
                       ))}
                     </tr>
                   </thead>
                   <tbody>
-                    {customers.length === 0 && <tr><td colSpan={6} style={{ textAlign: "center", padding: 40, color: "#aaa" }}>顧客がいません</td></tr>}
+                    {customers.length === 0 && <tr><td colSpan={7} style={{ textAlign: "center", padding: 40, color: "#aaa" }}>顧客がいません</td></tr>}
+                    {customers.length > 0 && showUnnumberedOnly && !customers.some(c => !String(c.customer_number ?? "").trim()) && (
+                      <tr><td colSpan={7} style={{ textAlign: "center", padding: 40, color: "#aaa" }}>未来院（顧客番号なし）の方はいません</td></tr>
+                    )}
                   {customers
+                    .filter(c => !showUnnumberedOnly || !String(c.customer_number ?? "").trim())
                     .filter(c => !customerListSearch || c.name?.includes(customerListSearch) || c.tel?.includes(customerListSearch) || c.kana?.includes(customerListSearch))
                     .sort((a, b) => {
                       const aVal = customerSortKey === "customer_number" ? (parseInt(a.customer_number) || 99999) : (a.kana || a.name || "");
@@ -7043,11 +7055,14 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                       const tkt = allCustomerTickets[c.id] || { purchase: 0, present: 0, ownPurchase: 0, ownPresent: 0, shared: false };
                       return (
                         <tr key={c.id} style={{ borderTop: "1px solid #f0ebe4", cursor: "pointer" }} onClick={() => { setCustomerTickets([]); setSelectedCustomer(c); fetchCustomerDetail(c.id); fetchCustomerHistory(c.id); fetchCustomerTickets(c.id); }}>
-                          <td style={{ padding: "12px 16px", fontSize: 13, color: "#3a5a3a" }}>{c.customer_number || i+1}</td>
+                          {/* 番号が空の方に行番号を出すと本物の顧客番号と見分けがつかないので「未採番」と出す（番号は受付時に付く） */}
+                          <td style={{ padding: "12px 16px", fontSize: 13, color: "#3a5a3a" }}>{String(c.customer_number ?? "").trim() ? c.customer_number : <span style={{ color: "#bbb", fontSize: 12 }}>未採番</span>}</td>
                           <td style={{ padding: "12px 16px", fontSize: 13, fontWeight: 600, color: "#5a9e7a" }}>{c.name}</td>
                           <td style={{ padding: "12px 16px", fontSize: 13, color: "#3a5a3a" }}>{c.tel}</td>
                           <td style={{ padding: "12px 16px", fontSize: 13, color: "#3a5a3a" }}>{c.email}</td>
                           <td style={{ padding: "12px 16px", fontSize: 13, color: c.line_user_id ? "#5a9e7a" : "#ccc" }}>{c.line_user_id ? "✓ 連携済" : "未連携"}</td>
+                          {/* 登録日（customers.created_at）。日本時間の日付で YYYY/MM/DD */}
+                          <td style={{ padding: "12px 16px", fontSize: 13, color: "#3a5a3a", whiteSpace: "nowrap" }}>{toJstDate(c.created_at)}</td>
                           <td style={{ padding: "8px 16px", fontSize: 12, color: "#3a5a3a" }} onClick={e => e.stopPropagation()}>
                             <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
                               {/* 枚数編集の初期値は本人名義の枚数（そのまま保存しても枚数が変わらないように）。共有の合計は modal に表示する */}

@@ -3,6 +3,7 @@ import { useState, useEffect, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import HomeScreenGuide from "../_lib/HomeScreenGuide";
 import { storeTel, deadlineMessage } from "../_lib/store-contacts";
+import { dbTimeIso } from "../_lib/db-time";
 
 // マイページのデータはすべて /api/mypage/* を経由する（Supabase を直接呼ばない）。
 // 各APIはセッションCookieの顧客IDで本人のデータだけを扱う。
@@ -558,7 +559,7 @@ function MyPageInner() {
                       <div style={{ fontSize: 14, fontWeight: 700, color: GREEN }}>{n.title}</div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         {!n.is_read && <div style={{ width: 8, height: 8, borderRadius: "50%", background: GREEN }} />}
-                        <div style={{ fontSize: 11, color: "#aaa" }}>{new Date(n.created_at).toLocaleDateString("ja-JP", { timeZone: "Asia/Tokyo" })}</div>
+                        <div style={{ fontSize: 11, color: "#aaa" }}>{new Date(dbTimeIso(n.created_at)).toLocaleDateString("ja-JP", { timeZone: "Asia/Tokyo" })}</div>
                       </div>
                     </div>
                     <div style={{ fontSize: 13, color: DARK, lineHeight: 1.7, whiteSpace: "pre-wrap" }}>{n.body}</div>
