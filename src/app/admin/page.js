@@ -1843,18 +1843,15 @@ const handleAdminQrInput = async (value) => {
     if (!Number.isInteger(count)) { alert("枚数を整数で入力してください。"); return; }
     if (count <= 0) { alert(`枚数が${count}枚になっています。1枚以上を入力してください。`); return; }
     if (count > 20 && !window.confirm(`枚数が${count}枚になっています（20枚を超えています）。\n入力に間違いはありませんか？`)) return;
-    // 発行日：券面に印字されている発行日。読み取れず空欄なら振替日（today）を issued_at に入れ、期限も本日から1年にする。
-    const issuedAtInput = String(paperTransferModal.issuedAt ?? "").trim();
-    if (issuedAtInput) {
-      if (!isValidYmd(issuedAtInput)) { alert("発行日は YYYY-MM-DD の形で入力してください。"); return; }
-      if (issuedAtInput > today) { alert("発行日が未来の日付になっています。入力をご確認ください"); return; }
-      const tenYearsAgo = new Date(); tenYearsAgo.setFullYear(tenYearsAgo.getFullYear() - 10);
-      if (issuedAtInput <= formatDate(tenYearsAgo) && !window.confirm(`発行日が${issuedAtInput}（10年以上前）になっています。\n入力に間違いはありませんか？`)) return;
-    }
-    const issuedAt = issuedAtInput || today;
+    // 発行日（必須）：券面に印字されている発行日。有効期限は券面に無いので、発行日から1年で算出する。
+    const issuedAt = String(paperTransferModal.issuedAt ?? "").trim();
+    if (!issuedAt) { alert("発行日を入力してください。券面に発行日の記載が無い、または読み取れない場合は、\nこの画面では振り替えずにオーナーにご確認ください。"); return; }
+    if (!isValidYmd(issuedAt)) { alert("発行日は YYYY-MM-DD の形で入力してください。"); return; }
+    if (issuedAt > today) { alert("発行日が未来の日付になっています。入力をご確認ください"); return; }
+    const tenYearsAgo = new Date(); tenYearsAgo.setFullYear(tenYearsAgo.getFullYear() - 10);
+    if (issuedAt <= formatDate(tenYearsAgo) && !window.confirm(`発行日が${issuedAt}（10年以上前）になっています。\n入力に間違いはありませんか？`)) return;
     const expiresAt = paperTransferExpiry(issuedAt);
     if (expiresAt < today) { alert(`この紙の金券は、発行日（${issuedAt}）から1年が過ぎているため期限切れです（期限 ${expiresAt}）。\n扱いを店舗でご判断ください`); return; }
-    if (!issuedAtInput && !window.confirm(`発行日が空欄です。本日（${today}）を発行日として、有効期限は ${expiresAt} になります。よろしいですか？`)) return;
 
     setPaperTransferModal(m => m && { ...m, saving: true });
     try {
@@ -1875,8 +1872,8 @@ const handleAdminQrInput = async (value) => {
       const typeLabel = type === "purchase" ? "購入金券" : "プレゼント金券";
       const msg = `紙の金券を${count}枚回収し、アプリに${count}枚追加します。\n` +
         `種別：${typeLabel}\n` +
-        `発行日：${issuedAtInput || `本日（${today}）`}\n` +
-        `有効期限：${expiresAt}（${issuedAtInput ? "発行日" : "本日"}から1年）\n` +
+        `発行日：${issuedAt}\n` +
+        `有効期限：${expiresAt}（発行日から1年）\n` +
         `追加後のこのお客様の有効枚数：${activeNow.length + count}枚` +
         (idList.length > 1 ? "（ご家族と共有している分を含む）" : "") + "\n\n" +
         "回収した紙の金券は破棄してください。よろしいですか？";
@@ -1893,7 +1890,8 @@ const handleAdminQrInput = async (value) => {
         issued_at: issuedAt,
         expires_at: expiresAt,
         status: "active",
-        notes: `紙の金券を回収してアプリに振替（${today} 受付` + (issuedAtInput ? `／券面の発行日 ${issuedAtInput}` : "") + `／有効期限 ${expiresAt}（${issuedAtInput ? "発行日" : "受付日"}から1年））` + (memo ? `／メモ：${memo}` : ""),
+        // notes は checkoutIssueNotes の形と一致させない（会計の取り消し・ポイント特典の判定が notes の完全一致のため）
+        notes: `紙の金券を回収してアプリに振替（${today} 受付／券面の発行日 ${issuedAt}／有効期限 ${expiresAt}（発行日から1年で算出））` + (memo ? `／メモ：${memo}` : ""),
       };
       const result = await issueGiftTicketsAllOrNothing(Array.from({ length: count }, () => ({ ...row })));
       if (!result.ok) {
@@ -1902,7 +1900,7 @@ const handleAdminQrInput = async (value) => {
       }
       const afterState = await captureGiftTicketState(customer.id);
       await logGiftTicketAction("paper_transfer", customer.id, beforeState,
-        { ...(afterState || {}), paper_transfer: { ticket_type: type, count, issued_at: issuedAtInput || null, expires_at: expiresAt, memo } });
+        { ...(afterState || {}), paper_transfer: { ticket_type: type, count, issued_at: issuedAt, expires_at: expiresAt, expires_auto: true, memo } });
       setPaperTransferModal(null);
       await fetchCustomerTickets(customer.id);
       await fetchAllCustomerTickets();
@@ -4082,22 +4080,25 @@ const handleAdminQrInput = async (value) => {
               <input type="number" min={1} step={1} inputMode="numeric" value={m.count} onChange={e => set({ count: e.target.value })} style={{ ...input, fontSize: 18, fontWeight: 700 }} />
             </div>
             <div style={{ marginBottom: 14 }}>
-              <label style={label}>発行日（紙に印字されている発行日）</label>
+              <label style={label}>発行日（必須・紙に印字されている発行日）</label>
               <input type="date" value={m.issuedAt || ""} onChange={e => set({ issuedAt: e.target.value })} style={input} />
-              <div style={{ fontSize: 11, color: "#999", marginTop: 4, lineHeight: 1.5 }}>券面の発行日を入れてください。読み取れないときは空欄のままで構いません（本日の日付が入ります）</div>
+              <div style={{ fontSize: 11, color: "#999", marginTop: 4, lineHeight: 1.5 }}>券面に印字されている発行日を入れてください。有効期限は発行日から1年で自動で決まります。</div>
               {(() => {
-                // 有効期限は入力させず、発行日（空欄なら本日）から1年で算出して表示だけする（保存時も同じ paperTransferExpiry で算出）
+                // 有効期限は入力させず、発行日から1年で算出して表示だけする（保存時も同じ paperTransferExpiry で算出）
                 const todayYmd = formatDate(new Date());
                 const issuedIn = String(m.issuedAt || "").trim();
                 const box = { marginTop: 8, padding: "8px 12px", borderRadius: 8, fontSize: 13, fontWeight: 700 };
-                if (issuedIn && !(isValidYmd(issuedIn) && issuedIn >= "1900-01-01")) {
+                if (!issuedIn) {
+                  return <div style={{ ...box, background: "#f5f5f5", color: "#999" }}>有効期限：発行日を入れると表示されます</div>;
+                }
+                if (!(isValidYmd(issuedIn) && issuedIn >= "1900-01-01")) {
                   return <div style={{ ...box, background: "#f5f5f5", color: "#999" }}>有効期限：発行日を確認してください</div>;
                 }
-                const exp = paperTransferExpiry(issuedIn || todayYmd);
+                const exp = paperTransferExpiry(issuedIn);
                 const expired = exp < todayYmd;
                 return (
                   <div style={{ ...box, background: expired ? "#fdecec" : "#f5f1ea", color: expired ? "#c0392b" : "#5a4a3a" }}>
-                    有効期限：{exp.replace(/-/g, "/")}（{issuedIn ? "発行日" : "本日"}から1年）
+                    有効期限：{exp.replace(/-/g, "/")}（発行日から1年）
                     {expired && <div style={{ marginTop: 2 }}>⚠ 期限切れです</div>}
                   </div>
                 );
