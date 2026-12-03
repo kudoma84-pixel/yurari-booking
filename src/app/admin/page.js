@@ -1835,6 +1835,17 @@ const handleAdminQrInput = async (value) => {
     if (count > 20 && !window.confirm(`枚数が${count}枚になっています（20枚を超えています）。\n入力に間違いはありませんか？`)) return;
     if (!/^\d{4}-\d{2}-\d{2}$/.test(expiresAt || "")) { alert("有効期限（紙の金券に印字されている期限）を入力してください。"); return; }
     if (expiresAt < today) { alert("この紙の金券は期限が切れています。扱いを店舗でご判断ください"); return; }
+    // 発行日（任意）：券面に記載があれば入力。空欄なら今までどおり振替日（today）を issued_at に入れる。
+    // 有効期限は発行日から自動計算しない（紙によって期間が違う可能性があるため）。
+    const issuedAtInput = String(paperTransferModal.issuedAt ?? "").trim();
+    if (issuedAtInput) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(issuedAtInput) || formatDate(new Date(issuedAtInput + "T00:00:00")) !== issuedAtInput) { alert("発行日は YYYY-MM-DD の形で入力してください。"); return; }
+      if (issuedAtInput > today) { alert("発行日が未来の日付になっています。入力をご確認ください"); return; }
+      if (issuedAtInput > expiresAt) { alert("発行日が有効期限より後になっています。入力をご確認ください"); return; }
+      const tenYearsAgo = new Date(); tenYearsAgo.setFullYear(tenYearsAgo.getFullYear() - 10);
+      if (issuedAtInput <= formatDate(tenYearsAgo) && !window.confirm(`発行日が${issuedAtInput}（10年以上前）になっています。\n入力に間違いはありませんか？`)) return;
+    }
+    const issuedAt = issuedAtInput || today;
 
     setPaperTransferModal(m => m && { ...m, saving: true });
     try {
@@ -1855,6 +1866,7 @@ const handleAdminQrInput = async (value) => {
       const typeLabel = type === "purchase" ? "購入金券" : "プレゼント金券";
       const msg = `紙の金券を${count}枚回収し、アプリに${count}枚追加します。\n` +
         `種別：${typeLabel}\n` +
+        `発行日：${issuedAtInput || "本日"}\n` +
         `有効期限：${expiresAt}\n` +
         `追加後のこのお客様の有効枚数：${activeNow.length + count}枚` +
         (idList.length > 1 ? "（ご家族と共有している分を含む）" : "") + "\n\n" +
@@ -1869,10 +1881,10 @@ const handleAdminQrInput = async (value) => {
         purchase_group_id: crypto.randomUUID(), // 1回の振替をひとまとめにする（途中で失敗したら、この分だけ消して1枚も残さない）
         ticket_name: PAPER_TRANSFER_TICKET_NAME,
         face_value: GIFT_TICKET_DEFAULT_FACE_VALUE,
-        issued_at: today,
+        issued_at: issuedAt,
         expires_at: expiresAt,
         status: "active",
-        notes: `紙の金券を回収してアプリに振替（${today} 受付／券面の期限 ${expiresAt}）` + (memo ? `／メモ：${memo}` : ""),
+        notes: `紙の金券を回収してアプリに振替（${today} 受付` + (issuedAtInput ? `／券面の発行日 ${issuedAtInput}` : "") + `／券面の期限 ${expiresAt}）` + (memo ? `／メモ：${memo}` : ""),
       };
       const result = await issueGiftTicketsAllOrNothing(Array.from({ length: count }, () => ({ ...row })));
       if (!result.ok) {
@@ -1881,7 +1893,7 @@ const handleAdminQrInput = async (value) => {
       }
       const afterState = await captureGiftTicketState(customer.id);
       await logGiftTicketAction("paper_transfer", customer.id, beforeState,
-        { ...(afterState || {}), paper_transfer: { ticket_type: type, count, expires_at: expiresAt, memo } });
+        { ...(afterState || {}), paper_transfer: { ticket_type: type, count, issued_at: issuedAtInput || null, expires_at: expiresAt, memo } });
       setPaperTransferModal(null);
       await fetchCustomerTickets(customer.id);
       await fetchAllCustomerTickets();
@@ -4064,6 +4076,11 @@ const handleAdminQrInput = async (value) => {
               <label style={label}>有効期限（必須・紙に印字されている期限）</label>
               <input type="date" value={m.expiresAt} onChange={e => set({ expiresAt: e.target.value })} style={input} />
             </div>
+            <div style={{ marginBottom: 14 }}>
+              <label style={label}>発行日（紙に記載があれば入力）</label>
+              <input type="date" value={m.issuedAt || ""} onChange={e => set({ issuedAt: e.target.value })} style={input} />
+              <div style={{ fontSize: 11, color: "#999", marginTop: 4, lineHeight: 1.5 }}>券面に発行日の記載がなければ、空欄のままで構いません（本日の日付が入ります）</div>
+            </div>
             <div style={{ marginBottom: 18 }}>
               <label style={label}>メモ（任意・券面の記載など）</label>
               <input value={m.memo} onChange={e => set({ memo: e.target.value })} style={input} />
@@ -4588,7 +4605,7 @@ const handleAdminQrInput = async (value) => {
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
           <div style={{ fontSize: 14, fontWeight: 700, color: "#3a5a3a" }}>保有金券</div>
           {/* 「金券の枚数編集」（顧客一覧の A/B ボタン）とは別の操作。既存の金券には触らず、回収した枚数だけ追加する */}
-          <button onClick={() => setPaperTransferModal({ customer: selectedCustomer, type: "", count: "", expiresAt: "", memo: "", saving: false })}
+          <button onClick={() => setPaperTransferModal({ customer: selectedCustomer, type: "", count: "", expiresAt: "", issuedAt: "", memo: "", saving: false })}
             style={{ padding: "6px 12px", borderRadius: 8, border: "1px solid #c9b89a", background: "#fdf8ef", color: "#8a6a3a", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
             📄 紙金券の振替
           </button>

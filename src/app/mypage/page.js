@@ -422,6 +422,15 @@ function MyPageInner() {
           <div style={{ fontSize: 22, fontWeight: 700, color: GREEN }}>{customer?.name} 様のマイページ</div>
         </div>
 
+        {/* 金券の保有枚数（金券タブの tickets.length と同じ数）。0枚・読み込み前・読み込み失敗時は出さない */}
+        {tickets.length > 0 && (
+          <button onClick={() => { setActiveTab("ticket"); fetchTickets(); }}
+            style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", background: "white", borderRadius: 14, padding: "14px 18px", marginBottom: 16, border: "2px solid " + ORANGE + "30", boxShadow: "0 2px 8px rgba(0,0,0,0.06)", cursor: "pointer", fontFamily: "inherit", textAlign: "left" }}>
+            <span style={{ fontSize: 14, fontWeight: 700, color: GREEN }}>🎫 保有中の金券</span>
+            <span style={{ fontSize: 20, fontWeight: 700, color: ORANGE }}>{tickets.length}枚 <span style={{ fontSize: 14, color: "#bbb", fontWeight: 400 }}>›</span></span>
+          </button>
+        )}
+
         <div style={{ marginBottom: 24 }}>
           <style>{`
             @media (max-width: 640px) {
