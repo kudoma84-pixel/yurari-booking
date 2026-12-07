@@ -10,9 +10,10 @@ const ORANGE = "#e07b39";
 const CREAM = "#fdf8f0";
 
 const ADMIN_USERS = [
-  { id: "minamiurawa", name: "南浦和店", password: "yurari-minami" },
-  { id: "toda", name: "戸田店", password: "yurari-toda" },
+  { id: "minamiurawa", name: "南浦和店" },
+  { id: "toda", name: "戸田店" },
 ];
+// パスワードはここに書かない（配信ファイルに入るため）。照合は /api/admin/login でサーバー側が行う。
 
 const statusColor = (s) => ({
   confirmed: "#5a9e7a",
@@ -105,16 +106,26 @@ function CheckinPageInner() {
     setTodayReceived(Array.isArray(data) ? data : []);
   };
 
-  const handleLogin = () => {
-    const user = ADMIN_USERS.find((u) => u.id === selectedStore && u.password === password);
-    if (user) {
-      setLoggedIn(true);
-      setCurrentStore(user);
-      setError("");
-      localStorage.setItem("yurari_admin_store", user.id);
-      localStorage.setItem("yurari_admin_expire", Date.now() + 12 * 60 * 60 * 1000);
-    } else {
-      setError("パスワードが違います");
+  const handleLogin = async () => {
+    const user = ADMIN_USERS.find((u) => u.id === selectedStore);
+    if (!user || !password) { setError("パスワードが違います"); return; }
+    try {
+      const r = await fetch("/api/admin/login", {
+        method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
+        body: JSON.stringify({ store: user.id, password }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok && data.ok) {
+        setLoggedIn(true);
+        setCurrentStore(user);
+        setError("");
+        localStorage.setItem("yurari_admin_store", user.id);
+        localStorage.setItem("yurari_admin_expire", Date.now() + 12 * 60 * 60 * 1000);
+      } else {
+        setError(r.status === 401 ? "パスワードが違います" : "ログインできませんでした。時間をおいてお試しください");
+      }
+    } catch {
+      setError("通信エラーでログインできませんでした");
     }
   };
 
