@@ -38,11 +38,5 @@ export function verifyLinkToken(token) {
 }
 
 // 管理画面のログインと同じ院・パスワードの組み合わせか（管理画面の認証と同じ水準）。
-// 環境変数 ADMIN_PASSWORDS（{"minamiurawa":"…","toda":"…"} の JSON）があればそちらを使う。
-export function checkAdminStore(store, password) {
-  let table = { minamiurawa: "yurari-minami", toda: "yurari-toda" };
-  if (process.env.ADMIN_PASSWORDS) {
-    try { table = JSON.parse(process.env.ADMIN_PASSWORDS); } catch { /* 既定値のまま */ }
-  }
-  return !!store && typeof password === "string" && table[store] === password;
-}
+// 照合本体は admin-auth.js（環境変数 ADMIN_PASSWORD_MINAMIURAWA / ADMIN_PASSWORD_TODA）。
+export { checkAdminStore } from "./admin-auth";

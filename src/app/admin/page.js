@@ -15,9 +15,10 @@ const STORES = [
 ];
 
 const ADMIN_USERS = [
-  { id: "minamiurawa", name: "南浦和本院", password: "yurari-minami" },
-  { id: "toda", name: "戸田院", password: "yurari-toda" },
+  { id: "minamiurawa", name: "南浦和本院" },
+  { id: "toda", name: "戸田院" },
 ];
+// パスワードはここに書かない（配信ファイルに入るため）。照合は /api/admin/login でサーバー側が行う。
 
 const PAYMENT_METHODS = [
   { id: "cash", name: "現金", icon: "💴" },
@@ -475,14 +476,29 @@ const [monthShiftOffDates, setMonthShiftOffDates] = useState(new Set());
   const subStoreId = currentStore ? (currentStore.id === "minamiurawa" ? "toda" : "minamiurawa") : null;
   const subStoreName = STORES.find(s => s.id === subStoreId)?.name || "";
 
- const handleLogin = () => {
-    const user = ADMIN_USERS.find(u => u.id === selectedStore && u.password === password);
-    if (user) {
-      setLoggedIn(true); setCurrentStore(user); setError("");
-      localStorage.setItem('yurari_admin_store', user.id);
-      localStorage.setItem('yurari_admin_expire', Date.now() + 12 * 60 * 60 * 1000);
+ const loggingInRef = useRef(false);
+ const handleLogin = async () => {
+    const user = ADMIN_USERS.find(u => u.id === selectedStore);
+    if (!user || !password) { setError("パスワードが違います"); return; }
+    if (loggingInRef.current) return;
+    loggingInRef.current = true;
+    try {
+      const r = await fetch("/api/admin/login", {
+        method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
+        body: JSON.stringify({ store: user.id, password }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok && data.ok) {
+        setLoggedIn(true); setCurrentStore(user); setError("");
+        localStorage.setItem('yurari_admin_store', user.id);
+        localStorage.setItem('yurari_admin_expire', Date.now() + 12 * 60 * 60 * 1000);
+      }
+      else setError(r.status === 401 ? "パスワードが違います" : "ログインできませんでした。時間をおいてお試しください");
+    } catch {
+      setError("通信エラーでログインできませんでした");
+    } finally {
+      loggingInRef.current = false;
     }
-    else setError("パスワードが違います");
   };
 
   const formatDate = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
