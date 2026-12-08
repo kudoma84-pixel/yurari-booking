@@ -637,6 +637,11 @@ const handleAdminQrInput = async (value) => {
       return;
     }
     const usedElsewhere = issuedUsed.filter(t => String(t.booking_id) !== String(booking.id));
+    // ③があるときは、まだ何も削除・変更していないこの時点で、続けるかを確かめる。
+    // 取り消し後のアラートだけだと、スタッフが取り消せたものと思って販売をやり直し、金券が二重に発行されるため。
+    if (usedElsewhere.length > 0) {
+      if (!window.confirm(`この会計で発行した金券のうち ${usedElsewhere.length}枚は、すでに別の会計で使われているため回収できません。\nこのまま取り消すと、再会計で金券を売り直したときに、その分だけ多く発行されます。\n\n取り消しを続けますか？`)) return;
+    }
     // ── 取り消しの各処理 ──
     // 1つずつ成否を確認し、失敗したらそこで止めて「終わった処理／終わっていない処理」を表示する
     // （すべてを元に戻すのは難しいため、スタッフが手で直せるよう、どこまで進んだかを残す）。
@@ -661,6 +666,23 @@ const handleAdminQrInput = async (value) => {
     // 明細が読めていない場合は従来どおり戻す。
     const pointWasAdded = Array.isArray(booking.paymentItems) ? isPointEligibleItems(booking.paymentItems) : true;
     const req = (url, init) => async () => (await fetch(url, init)).ok;
+    // 金券の削除・戻しで、対象になった枚数を数える（取り消しのログ用）。
+    // headers は Prefer: return=representation なので、応答に対象の行が返る。
+    // 枚数を読めなくても取り消しそのものは止めない（その枚数は null で記録する）。
+    const ticketCounts = {};
+    // ログ用に、取り消し前の金券の状態を控える（読むだけ。読めなくても取り消しは続ける）
+    const ticketStateBefore = booking.customer_id ? await captureGiftTicketState(booking.customer_id) : null;
+    const reqCount = (key, url, init) => async () => {
+      const res = await fetch(url, init);
+      if (!res.ok) return false;
+      try {
+        const rows = await res.json();
+        ticketCounts[key] = Array.isArray(rows) ? rows.length : null;
+      } catch (e) {
+        ticketCounts[key] = null;
+      }
+      return true;
+    };
     const steps = [
       ...(booking.payment ? [
         { label: "会計の明細の削除", run: req(`${SUPABASE_URL}/rest/v1/payment_items?payment_id=eq.${booking.payment.id}`, { method: "DELETE", headers }) },
@@ -668,12 +690,12 @@ const handleAdminQrInput = async (value) => {
         { label: "会計そのものの削除", run: req(`${SUPABASE_URL}/rest/v1/payments?id=eq.${booking.payment.id}`, { method: "DELETE", headers }) },
       ] : []),
       // ①
-      { label: "この会計で発行した未使用の金券の削除", run: req(`${SUPABASE_URL}/rest/v1/gift_tickets?${issuedHereFilter}&status=eq.active`, { method: "DELETE", headers }) },
-      { label: "この会計で発行した未使用の金券（発行元の記録がない古い金券）の削除", run: req(`${SUPABASE_URL}/rest/v1/gift_tickets?booking_id=eq.${booking.id}&checkout_action=in.(${issueMarks.join(",")})&notes=is.null&status=eq.active`, { method: "DELETE", headers }) },
+      { label: "この会計で発行した未使用の金券の削除", run: reqCount("deleted_unused", `${SUPABASE_URL}/rest/v1/gift_tickets?${issuedHereFilter}&status=eq.active`, { method: "DELETE", headers }) },
+      { label: "この会計で発行した未使用の金券（発行元の記録がない古い金券）の削除", run: reqCount("deleted_unused_legacy", `${SUPABASE_URL}/rest/v1/gift_tickets?booking_id=eq.${booking.id}&checkout_action=in.(${issueMarks.join(",")})&notes=is.null&status=eq.active`, { method: "DELETE", headers }) },
       // ②（④より先に行う）
-      { label: "この会計で発行して、この会計で使った金券の削除", run: req(`${SUPABASE_URL}/rest/v1/gift_tickets?${issuedHereFilter}&booking_id=eq.${booking.id}&status=eq.used`, { method: "DELETE", headers }) },
+      { label: "この会計で発行して、この会計で使った金券の削除", run: reqCount("deleted_used_here", `${SUPABASE_URL}/rest/v1/gift_tickets?${issuedHereFilter}&booking_id=eq.${booking.id}&status=eq.used`, { method: "DELETE", headers }) },
       // ④
-      { label: "この会計で使った金券を未使用に戻す", run: req(`${SUPABASE_URL}/rest/v1/gift_tickets?booking_id=eq.${booking.id}&status=eq.used`, {
+      { label: "この会計で使った金券を未使用に戻す", run: reqCount("restored", `${SUPABASE_URL}/rest/v1/gift_tickets?booking_id=eq.${booking.id}&status=eq.used`, {
         method: "PATCH", headers,
         body: JSON.stringify({ status: "active", used_at: null, booking_id: null }),
       }) },
@@ -717,8 +739,32 @@ const handleAdminQrInput = async (value) => {
       }
       doneLabels.push(steps[i].label);
     }
+    // 取り消しが最後まで終わったときだけ記録する。記録に失敗しても取り消しは終わっているので止めない
+    // （logGiftTicketAction は失敗を console.error にとどめる）。
+    if (booking.customer_id) {
+      const ticketStateAfter = await captureGiftTicketState(booking.customer_id);
+      await logGiftTicketAction("payment_revert", booking.customer_id, ticketStateBefore, {
+        ...(ticketStateAfter || {}),
+        payment_revert: {
+          payment_id: booking.payment?.id || null,
+          booking_id: booking.id,
+          booking_date: booking.booking_date || null,
+          total: booking.payment?.total ?? null,
+          // ①この会計で発行した未使用の金券（notes で判定したもの／notes の記録がない古い金券）
+          deleted_unused: ticketCounts.deleted_unused ?? null,
+          deleted_unused_legacy: ticketCounts.deleted_unused_legacy ?? null,
+          // ②この会計で発行して、この会計で使った金券
+          deleted_used_here: ticketCounts.deleted_used_here ?? null,
+          // ④この会計で使った金券を未使用に戻した枚数
+          restored: ticketCounts.restored ?? null,
+          // ③この会計で発行して、別の会計ですでに使われていたため回収できなかった金券
+          not_recovered: usedElsewhere.length,
+          not_recovered_ids: usedElsewhere.map(t => t.id),
+        },
+      });
+    }
     if (Array.isArray(usedElsewhere) && usedElsewhere.length > 0) {
-      alert(`この会計で発行した金券のうち${usedElsewhere.length}枚は、すでに別の会計で使用済みのため回収できません。\n（再会計で金券の販売・プレゼントをやり直すと、その分多く発行されます）`);
+      alert(`この会計で発行した金券のうち${usedElsewhere.length}枚は、すでに別の会計で使用済みのため回収できません。\n（再会計で金券の販売・プレゼントをやり直すと、その分多く発行されます）\n\n※ 取り消し前にご確認いただいた分です`);
     }
     setSelectedCompletedPayment(null);
     fetchCompletedBookings();
