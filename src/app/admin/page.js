@@ -554,10 +554,6 @@ const handleAdminQrInput = async (value) => {
     method: "PATCH", headers,
     body: JSON.stringify({ status: "received" }),
   });
-  await fetch(`${SUPABASE_URL}/rest/v1/rpc/assign_customer_number`, {
-    method: "POST", headers,
-    body: JSON.stringify({ p_customer_id: customer.id, p_store_id: currentStore.id }),
-  });
   setCheckinResult({ status: "ok", message: `${customer.name}様 受付完了！` });
   setTimeout(() => setCheckinResult(null), 4000);
   fetchTodayReceived();
@@ -2166,7 +2162,7 @@ const handleAdminQrInput = async (value) => {
   // ===== 窓口での新規顧客登録 =====
   // 項目はお客様用フォーム（src/app/src/page.js の profile）と同じ。
   // 必須は 氏名・フリガナ・電話番号 のみ（ご年配の方はメールや住所が分からないことがあるため）。
-  // 顧客番号は入れない（受付時に assign_customer_number で採番される）。
+  // 顧客番号は入れない（会計の確定時に assign_customer_number で採番される）。
   const openNewCustomerForm = () => {
     setNewCustomerForm({ name: "", kana: "", zipcode: "", address: "", tel: "", birthYear: "", birthMonth: "", birthDay: "", email: "", firstVisit: "初めて", notes: "" });
     setNewCustomerError("");
@@ -3316,6 +3312,40 @@ const handleAdminQrInput = async (value) => {
     return { ...p, [key]: Math.min(99, Math.max(0, (p[key] || 0) + delta)) };
   }));
 
+  // 会計が成功したあとに、顧客番号がまだ無いお客様へ番号を付ける（受付時には付けない）。
+  // storeId には会計（payments）の store_id を渡す。どの系列の番号になるかは DB の assign_customer_number が決める。
+  // 会計はすでに確定しているので、何が起きても例外は外に出さず console.error にとどめる。
+  const assignCustomerNumberAfterPayment = async (customerId, storeId, paymentId) => {
+    const readCustomer = async () => {
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${customerId}&select=id,customer_number`, { headers, cache: "no-store" });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !Array.isArray(data) || !data[0]) throw new Error(`顧客番号を確認できませんでした（${res.status}）`);
+      return data[0];
+    };
+    try {
+      // 画面が持っている番号は古いことがあるため、必ず読み直して判定する。
+      // すでに番号がある・確認できないときは採番を呼ばない（番号が変わるのを防ぐ）。
+      let customer = await readCustomer();
+      if (!customerNumberOf(customer)) {
+        const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/assign_customer_number`, {
+          method: "POST", headers,
+          body: JSON.stringify({ p_customer_id: customerId, p_store_id: storeId }),
+        });
+        if (!res.ok) throw new Error(`assign_customer_number ${res.status} ${(await res.text().catch(() => "")).slice(0, 200)}`);
+        customer = await readCustomer();
+        if (!customerNumberOf(customer)) throw new Error("採番を呼びましたが、顧客番号が空のままです");
+      }
+      // 画面に出ている顧客情報へ反映する
+      const customer_number = customer.customer_number;
+      setCheckoutResult(prev => prev?.paymentId === paymentId ? { ...prev, customerNumber: customerNumberOf(customer) } : prev);
+      setSelectedCustomer(prev => prev?.id === customerId ? { ...prev, customer_number } : prev);
+      setCustomers(prev => prev.map(c => c.id === customerId ? { ...c, customer_number } : c));
+      setBookings(prev => prev.map(b => b.customer_id === customerId && b.customers ? { ...b, customers: { ...b.customers, customer_number } } : b));
+    } catch (e) {
+      console.error("[顧客番号] 会計後の採番に失敗しました（会計は確定済みです）", { customer_id: customerId, store_id: storeId, payment_id: paymentId }, e);
+    }
+  };
+
   const savePayment = async () => {
     if (isSavingPayment) return;
     // 明細（payment_items）が0件の会計は確定させない（合計0円そのものは割引で起こり得るので止めない）
@@ -3478,6 +3508,11 @@ const handleAdminQrInput = async (value) => {
     setCheckoutComplete(true);
     fetchTodayBookings();
     fetchCompletedBookings();
+    // 会計が登録できたときだけ顧客番号を付ける。店舗は上で登録した会計の store_id と同じもの。
+    // 採番が遅い・失敗するときも会計の完了を待たせないよう、await しない（例外は関数の中で処理する）。
+    if (paymentId && checkoutBooking?.customer_id) {
+      assignCustomerNumberAfterPayment(checkoutBooking.customer_id, paymentData[0].store_id || currentStore.id, paymentId);
+    }
     } finally {
       setIsSavingPayment(false);
     }
@@ -3651,20 +3686,8 @@ const handleAdminQrInput = async (value) => {
     if (timestampField) updateData[timestampField] = now;
     await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${id}`, { method: "PATCH", headers, body: JSON.stringify(updateData) });
     fetchMonthCalendarData(currentMonth);
-    
-    // 受付時に顧客番号を付番
-    if (status === 'received') {
-      const booking = bookings.find(b => b.id === id);
-      if (booking?.customer_id) {
-        await fetch(`${SUPABASE_URL}/rest/v1/rpc/assign_customer_number`, {
-          method: "POST", headers,
-          body: JSON.stringify({
-            p_customer_id: booking.customer_id,
-            p_store_id: currentStore.id
-          }),
-        });
-      }
-    }
+
+    // 顧客番号は受付では付けない（会計の確定時に付ける。assignCustomerNumberAfterPayment）
     // キャンセル時にマイページ通知
     if (status === "cancelled") {
       const booking = bookings.find(b => b.id === id);
@@ -5819,7 +5842,10 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
               <div style={{ maxWidth: 480, margin: "0 auto", textAlign: "center", paddingTop: 40 }}>
                 <div style={{ fontSize: 64, marginBottom: 16 }}>✅</div>
                 <div style={{ fontSize: 22, fontWeight: 700, color: "#3a5a3a", marginBottom: 8 }}>会計完了！</div>
-                <div style={{ fontSize: 14, color: "#7a9a7a", marginBottom: 32 }}>{checkoutResult?.customerName} 様</div>
+                <div style={{ fontSize: 14, color: "#7a9a7a", marginBottom: 32 }}>
+                  {checkoutResult?.customerName} 様
+                  {checkoutResult?.customerNumber && <div style={{ fontSize: 16, fontWeight: 700, color: "#3a5a3a", marginTop: 6 }}>顧客番号 {checkoutResult.customerNumber}</div>}
+                </div>
                 <div style={{ background: "linear-gradient(135deg, #eaf5ec, #e0f0e8)", borderRadius: 16, padding: "24px", marginBottom: 24 }}>
                   <div style={{ fontSize: 13, color: "#7a9a7a", marginBottom: 4 }}>お支払い金額</div>
                   <div style={{ fontSize: 32, fontWeight: 700, color: "#3a5a3a" }}>{formatPrice(checkoutResult?.total || 0)}</div>

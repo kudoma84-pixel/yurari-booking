@@ -237,7 +237,7 @@ const CUSTOMER_COLS = "id,name,kana,tel,tel2,email,zipcode,address,birthday,gend
 // booking-form/register と同じく「電話番号（tel）の一致」で照合し、ハイフンなどの書き方の違いは同じ番号として扱う。
 //   1件 → その顧客に紐づける（既存の値は上書きせず、空欄だけ補う）
 //   2件以上 → 登録しない（{ error: "multiple" }）
-//   0件 → 新規作成（顧客番号は付けない。受付時に assign_customer_number で採番）
+//   0件 → 新規作成（顧客番号は付けない。会計の確定時に assign_customer_number で採番）
 export async function matchOrCreateCustomer(headers, profile) {
   const d = digits(profile.tel);
   if (!d) throw new Error("電話番号が空です");
