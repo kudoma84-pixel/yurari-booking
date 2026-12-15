@@ -5483,32 +5483,32 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                       ) : monthlyReport.staffTreatments.groups.length === 0 ? (
                         <div style={{ color: "#aaa", fontSize: 13, textAlign: "center", padding: 20 }}>データなし</div>
                       ) : (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                           {monthlyReport.staffTreatments.groups.map(g => (
                             <div key={g.staff}>
-                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", fontSize: 13, fontWeight: 700, color: "#3a5a3a", marginBottom: 6 }}>
+                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", fontSize: 13, fontWeight: 700, color: "#3a5a3a", marginBottom: 3 }}>
                                 <span>{g.staff}</span>
                                 <span style={{ fontSize: 12, color: "#7a9a7a" }}>{g.people}人 / {g.total}件</span>
                               </div>
                               <div style={{ overflowX: "auto" }}>
-                                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                                <table style={{ width: "auto", borderCollapse: "collapse", fontSize: 12 }}>
                                   <thead>
                                     <tr style={{ background: "#f5f2ef" }}>
                                       {["顧客番号","お名前","回数", ...Array.from({ length: monthlyReport.staffTreatments.maxVisits || 0 }, (_, i) => `${i + 1}回目`)].map(h => (
-                                        <th key={h} style={{ padding: "8px 14px", textAlign: h === "回数" ? "right" : "left", fontSize: 12, fontWeight: 700, color: "#7a9a7a", whiteSpace: "nowrap" }}>{h}</th>
+                                        <th key={h} style={{ width: h === "顧客番号" ? 70 : h === "お名前" ? 160 : h === "回数" ? 50 : 58, padding: "3px 10px", textAlign: h === "回数" ? "right" : "left", fontSize: 12, fontWeight: 700, color: "#7a9a7a", whiteSpace: "nowrap" }}>{h}</th>
                                       ))}
                                     </tr>
                                   </thead>
                                   <tbody>
                                     {g.rows.map(r => (
                                       <tr key={r.key} style={{ borderTop: "1px solid #f0ebe4", background: r.count >= 3 ? "#FFF6E5" : undefined }}>
-                                        <td style={{ padding: "8px 14px", color: r.customerNumber === "未採番" ? "#aaa" : "#3a5a3a", whiteSpace: "nowrap" }}>{r.customerNumber}</td>
-                                        <td style={{ padding: "8px 14px", color: "#3a5a3a", whiteSpace: "nowrap" }}>{r.customerName}</td>
-                                        <td style={{ padding: "8px 14px", color: "#3a5a3a", textAlign: "right", whiteSpace: "nowrap" }}>{r.count}</td>
+                                        <td style={{ padding: "3px 10px", color: r.customerNumber === "未採番" ? "#aaa" : "#3a5a3a", whiteSpace: "nowrap" }}>{r.customerNumber}</td>
+                                        <td style={{ padding: "3px 10px", color: "#3a5a3a", whiteSpace: "nowrap" }}>{r.customerName}</td>
+                                        <td style={{ padding: "3px 10px", color: "#3a5a3a", textAlign: "right", whiteSpace: "nowrap" }}>{r.count}</td>
                                         {Array.from({ length: monthlyReport.staffTreatments.maxVisits || 0 }, (_, i) => {
                                           const d = r.dates[i];
                                           return (
-                                            <td key={i} style={{ padding: "8px 14px", color: "#3a5a3a", whiteSpace: "nowrap" }}>{d ? `${parseInt(d.slice(5, 7))}/${parseInt(d.slice(8, 10))}` : ""}</td>
+                                            <td key={i} style={{ padding: "3px 10px", color: "#3a5a3a", whiteSpace: "nowrap" }}>{d ? `${parseInt(d.slice(5, 7))}/${parseInt(d.slice(8, 10))}` : ""}</td>
                                           );
                                         })}
                                       </tr>
