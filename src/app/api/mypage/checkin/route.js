@@ -21,9 +21,7 @@ export async function POST(request) {
     await sbFetch(headers, `bookings?id=eq.${encodeURIComponent(booking.id)}&customer_id=eq.${encodeURIComponent(customer.id)}`, {
       method: "PATCH", body: JSON.stringify({ status: "received" }),
     });
-    await sbFetch(headers, "rpc/assign_customer_number", {
-      method: "POST", body: JSON.stringify({ p_customer_id: customer.id, p_store_id: booking.store_id }),
-    });
+    // 顧客番号は受付では付けない（管理画面で会計を確定したときに付ける）
     return NextResponse.json({ ok: true });
   } catch (e) {
     console.error("[mypage-checkin]", e.message);
