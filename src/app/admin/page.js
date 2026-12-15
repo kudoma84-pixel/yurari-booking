@@ -1155,12 +1155,15 @@ const handleAdminQrInput = async (value) => {
       // 並列フェッチ（payments は売上計上日 sales_date 基準）
       // 予約・会計は6ヶ月分で1,000件を超えうるので全件を分割取得する。
       // 1つでも読み込めなければ、少なく出た数字を見せないよう月報を出さずに止める
-      const [bookingsRaw, paymentsRaw, pyPayRaw, pyBookRaw, shiftsRaw] = await Promise.all([
+      // ただし「担当者別の施術一覧」（treatmentsRaw）だけは売上の数字に関わらないので、
+      // 読み込めなくても月報は出し、一覧の欄に読み込めなかったことを表示する
+      const [bookingsRaw, paymentsRaw, pyPayRaw, pyBookRaw, shiftsRaw, treatmentsRaw] = await Promise.all([
         fetchAllRows(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=gte.${h6Start}&booking_date=lte.${h6End}&select=id,customer_id,staff_id,staff_name,booking_date,status&order=booking_date.asc,id.asc`, headers, "monthly:bookings"),
         fetchAllRows(`${SUPABASE_URL}/rest/v1/payments?store_id=eq.${currentStore.id}&${salesDateRangeFilter(h6Start, h6End)}&select=id,booking_id,total,created_at,sales_date&order=id.asc`, headers, "monthly:payments"),
         fetchAllRows(`${SUPABASE_URL}/rest/v1/payments?store_id=eq.${currentStore.id}&${salesDateRangeFilter(pyStart, pyEnd)}&select=id,total&order=id.asc`, headers, "monthly:pyPayments"),
         fetchAllRows(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=gte.${pyStart}&booking_date=lte.${pyEnd}&select=id,status,staff_name&order=id.asc`, headers, "monthly:pyBookings"),
         fetchAllRows(`${SUPABASE_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&work_date=gte.${curStart}&work_date=lte.${curEnd}&select=id,staff_id,work_date&order=id.asc`, headers, "monthly:shifts"),
+        fetchAllRows(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&status=eq.completed&booking_date=gte.${curStart}&booking_date=lte.${curEnd}&select=id,booking_date,booking_time,staff_name,store_id,customer_id&order=booking_date.asc,booking_time.asc,id.asc`, headers, "monthly:treatments"),
       ]);
       if ([bookingsRaw, paymentsRaw, pyPayRaw, pyBookRaw, shiftsRaw].some(r => r === null)) {
         throw new Error("予約・会計・シフトのいずれかを読み込めませんでした。ページを再読み込みしてください");
@@ -1309,6 +1312,46 @@ const handleAdminQrInput = async (value) => {
         };
       });
 
+      // 担当者別の施術一覧（当月の施術完了分）。
+      // 売上の数字とは別に組み立て、失敗しても月報全体は止めずに staffTreatments.error に理由を残す
+      const staffTreatments = await (async () => {
+        if (treatmentsRaw === null) return { error: "施術の記録を読み込めませんでした", groups: [] };
+        try {
+          // 顧客番号・氏名を引く（100件ごとチャンク）
+          const tCustIds = [...new Set(treatmentsRaw.map(b => b.customer_id).filter(Boolean))];
+          const tCustMap = {};
+          for (let i = 0; i < tCustIds.length; i += 100) {
+            const chunk = tCustIds.slice(i, i + 100);
+            const res = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=in.(${chunk.join(',')})&select=id,customer_number,name`, { headers });
+            if (!res.ok) throw new Error(`顧客の取得に失敗（${res.status}）`);
+            const raw = await res.json();
+            if (!Array.isArray(raw)) throw new Error("顧客の応答が配列でない");
+            raw.forEach(c => { tCustMap[c.id] = c; });
+          }
+          const byStaff = {};
+          treatmentsRaw.forEach(b => {
+            const staff = (b.staff_name || "").trim() || "担当なし";
+            if (!byStaff[staff]) byStaff[staff] = { staff, rows: [] };
+            const c = b.customer_id ? tCustMap[b.customer_id] : null;
+            const num = String(c?.customer_number ?? "").trim();
+            byStaff[staff].rows.push({
+              id: b.id,
+              date: b.booking_date,
+              time: (b.booking_time || "").slice(0, 5),
+              customerNumber: c ? (num || "未採番") : "－",
+              customerName: c?.name || "（顧客情報なし）",
+            });
+          });
+          // 件数の多い担当者から。「担当なし」は最後
+          const groups = Object.values(byStaff).sort((a, b) =>
+            (a.staff === "担当なし") - (b.staff === "担当なし") || b.rows.length - a.rows.length || a.staff.localeCompare(b.staff, "ja"));
+          return { error: null, groups };
+        } catch (e) {
+          console.error('[fetchMonthlyReport:treatments]', e);
+          return { error: "顧客番号・氏名を読み込めませんでした", groups: [] };
+        }
+      })();
+
       setMonthlyReport({
         month: monthStr,
         totalVisits: curMd.bookings.length,
@@ -1323,6 +1366,7 @@ const handleAdminQrInput = async (value) => {
         history,
         staffBreakdown: Object.values(staffMap2).sort((a, b) => b.count - a.count),
         staffWorkDays,
+        staffTreatments,
       });
     } catch (e) {
       console.error('[fetchMonthlyReport]', e);
@@ -5396,6 +5440,49 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                       </div>
                     )}
                   </div>
+
+                  {/* 担当者別の施術一覧（最初は閉じておく） */}
+                  <details style={{ background: "white", borderRadius: 16, padding: "20px 24px", boxShadow: "0 2px 8px rgba(0,0,0,0.06)" }}>
+                    <summary style={{ fontSize: 14, fontWeight: 700, color: "#3a5a3a", cursor: "pointer" }}>👤 担当者別の施術一覧</summary>
+                    <div style={{ marginTop: 14 }}>
+                      {!monthlyReport.staffTreatments || monthlyReport.staffTreatments.error ? (
+                        <div style={{ color: "#e07070", fontSize: 13, textAlign: "center", padding: 20 }}>
+                          {monthlyReport.staffTreatments?.error || "施術一覧を読み込めませんでした"}。「更新」を押すと読み込み直します（上の売上の数字には影響しません）
+                        </div>
+                      ) : monthlyReport.staffTreatments.groups.length === 0 ? (
+                        <div style={{ color: "#aaa", fontSize: 13, textAlign: "center", padding: 20 }}>データなし</div>
+                      ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+                          {monthlyReport.staffTreatments.groups.map(g => (
+                            <div key={g.staff}>
+                              <div style={{ fontSize: 13, fontWeight: 700, color: "#3a5a3a", marginBottom: 6 }}>{g.staff}（{g.rows.length}件）</div>
+                              <div style={{ overflowX: "auto" }}>
+                                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                                  <thead>
+                                    <tr style={{ background: "#f5f2ef" }}>
+                                      {["日付","時刻","顧客番号","氏名"].map(h => (
+                                        <th key={h} style={{ padding: "8px 14px", textAlign: "left", fontSize: 12, fontWeight: 700, color: "#7a9a7a", whiteSpace: "nowrap" }}>{h}</th>
+                                      ))}
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {g.rows.map(r => (
+                                      <tr key={r.id} style={{ borderTop: "1px solid #f0ebe4" }}>
+                                        <td style={{ padding: "8px 14px", color: "#3a5a3a", whiteSpace: "nowrap" }}>{r.date ? `${parseInt(r.date.slice(5, 7))}/${parseInt(r.date.slice(8, 10))}` : "－"}</td>
+                                        <td style={{ padding: "8px 14px", color: "#888", whiteSpace: "nowrap" }}>{r.time || "－"}</td>
+                                        <td style={{ padding: "8px 14px", color: r.customerNumber === "未採番" ? "#aaa" : "#3a5a3a", whiteSpace: "nowrap" }}>{r.customerNumber}</td>
+                                        <td style={{ padding: "8px 14px", color: "#3a5a3a" }}>{r.customerName}</td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </details>
 
                 </div>
               );
