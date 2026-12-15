@@ -1155,12 +1155,15 @@ const handleAdminQrInput = async (value) => {
       // 並列フェッチ（payments は売上計上日 sales_date 基準）
       // 予約・会計は6ヶ月分で1,000件を超えうるので全件を分割取得する。
       // 1つでも読み込めなければ、少なく出た数字を見せないよう月報を出さずに止める
-      const [bookingsRaw, paymentsRaw, pyPayRaw, pyBookRaw, shiftsRaw] = await Promise.all([
+      // ただし「担当者別の施術一覧」（treatmentsRaw）だけは売上の数字に関わらないので、
+      // 読み込めなくても月報は出し、一覧の欄に読み込めなかったことを表示する
+      const [bookingsRaw, paymentsRaw, pyPayRaw, pyBookRaw, shiftsRaw, treatmentsRaw] = await Promise.all([
         fetchAllRows(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=gte.${h6Start}&booking_date=lte.${h6End}&select=id,customer_id,staff_id,staff_name,booking_date,status&order=booking_date.asc,id.asc`, headers, "monthly:bookings"),
         fetchAllRows(`${SUPABASE_URL}/rest/v1/payments?store_id=eq.${currentStore.id}&${salesDateRangeFilter(h6Start, h6End)}&select=id,booking_id,total,created_at,sales_date&order=id.asc`, headers, "monthly:payments"),
         fetchAllRows(`${SUPABASE_URL}/rest/v1/payments?store_id=eq.${currentStore.id}&${salesDateRangeFilter(pyStart, pyEnd)}&select=id,total&order=id.asc`, headers, "monthly:pyPayments"),
         fetchAllRows(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=gte.${pyStart}&booking_date=lte.${pyEnd}&select=id,status,staff_name&order=id.asc`, headers, "monthly:pyBookings"),
         fetchAllRows(`${SUPABASE_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&work_date=gte.${curStart}&work_date=lte.${curEnd}&select=id,staff_id,work_date&order=id.asc`, headers, "monthly:shifts"),
+        fetchAllRows(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&status=eq.completed&booking_date=gte.${curStart}&booking_date=lte.${curEnd}&select=id,booking_date,booking_time,staff_name,store_id,customer_id&order=booking_date.asc,booking_time.asc,id.asc`, headers, "monthly:treatments"),
       ]);
       if ([bookingsRaw, paymentsRaw, pyPayRaw, pyBookRaw, shiftsRaw].some(r => r === null)) {
         throw new Error("予約・会計・シフトのいずれかを読み込めませんでした。ページを再読み込みしてください");
@@ -1309,6 +1312,77 @@ const handleAdminQrInput = async (value) => {
         };
       });
 
+      // 担当者別の施術一覧（当月の施術完了分）。
+      // 売上の数字とは別に組み立て、失敗しても月報全体は止めずに staffTreatments.error に理由を残す
+      const staffTreatments = await (async () => {
+        if (treatmentsRaw === null) return { error: "施術の記録を読み込めませんでした", groups: [] };
+        try {
+          // 顧客番号・氏名を引く（100件ごとチャンク）
+          const tCustIds = [...new Set(treatmentsRaw.map(b => b.customer_id).filter(Boolean))];
+          const tCustMap = {};
+          for (let i = 0; i < tCustIds.length; i += 100) {
+            const chunk = tCustIds.slice(i, i + 100);
+            const res = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=in.(${chunk.join(',')})&select=id,customer_number,name`, { headers });
+            if (!res.ok) throw new Error(`顧客の取得に失敗（${res.status}）`);
+            const raw = await res.json();
+            if (!Array.isArray(raw)) throw new Error("顧客の応答が配列でない");
+            raw.forEach(c => { tCustMap[c.id] = c; });
+          }
+          // 「担当者 × 顧客」で1行にまとめ、施術日を並べる（同じ日に2回なら同じ日付が2つ並ぶ）
+          const byStaff = {};
+          treatmentsRaw.forEach(b => {
+            const staff = (b.staff_name || "").trim() || "担当なし";
+            if (!byStaff[staff]) byStaff[staff] = { staff, total: 0, rowMap: {} };
+            const g = byStaff[staff];
+            g.total++;
+            // customer_id のない予約は誰か分からないので、1件ずつ別の行にする
+            const key = b.customer_id || `none:${b.id}`;
+            if (!g.rowMap[key]) {
+              const c = b.customer_id ? tCustMap[b.customer_id] : null;
+              const num = String(c?.customer_number ?? "").trim();
+              g.rowMap[key] = {
+                key,
+                customerNumber: c ? (num || "未採番") : "－",
+                hasNumber: !!(c && num),
+                customerName: c?.name || "（顧客情報なし）",
+                visits: [],
+              };
+            }
+            g.rowMap[key].visits.push({ date: b.booking_date, time: b.booking_time || "", id: b.id });
+          });
+          const byNumber = (a, b) => {
+            // 番号のある行 → 未採番 → 顧客情報なし（－）の順。番号どうしは数の昇順（数字でない番号は文字列として比べる）
+            const rank = (r) => (r.hasNumber ? 0 : r.customerNumber === "未採番" ? 1 : 2);
+            if (rank(a) !== rank(b)) return rank(a) - rank(b);
+            if (!a.hasNumber) return 0;
+            const na = /^\d+$/.test(a.customerNumber) ? Number(a.customerNumber) : NaN;
+            const nb = /^\d+$/.test(b.customerNumber) ? Number(b.customerNumber) : NaN;
+            if (!isNaN(na) && !isNaN(nb)) return na - nb;
+            return a.customerNumber.localeCompare(b.customerNumber, "ja", { numeric: true });
+          };
+          let maxVisits = 0;
+          const groups = Object.values(byStaff).map(g => {
+            const rows = Object.values(g.rowMap).map(r => {
+              // 古い順（同じ日は時刻順）
+              const visits = [...r.visits].sort((x, y) => (x.date || "").localeCompare(y.date || "") || x.time.localeCompare(y.time) || String(x.id).localeCompare(String(y.id)));
+              maxVisits = Math.max(maxVisits, visits.length);
+              return { key: r.key, customerNumber: r.customerNumber, hasNumber: r.hasNumber, customerName: r.customerName, count: visits.length, dates: visits.map(v => v.date) };
+            });
+            // 来院回数の多い順。同じ回数なら顧客番号の昇順、未採番は最後
+            rows.sort((a, b) => b.count - a.count || byNumber(a, b) || a.customerName.localeCompare(b.customerName, "ja"));
+            return { staff: g.staff, people: rows.length, total: g.total, rows };
+          });
+          // 延べ件数の多い担当者から。「担当なし」は最後
+          groups.sort((a, b) =>
+            (a.staff === "担当なし") - (b.staff === "担当なし") || b.total - a.total || a.staff.localeCompare(b.staff, "ja"));
+          // 「◯回目」の列数は、その月・その店舗の最大来院回数（1行の最大回数）にそろえる
+          return { error: null, groups, maxVisits };
+        } catch (e) {
+          console.error('[fetchMonthlyReport:treatments]', e);
+          return { error: "顧客番号・氏名を読み込めませんでした", groups: [] };
+        }
+      })();
+
       setMonthlyReport({
         month: monthStr,
         totalVisits: curMd.bookings.length,
@@ -1323,6 +1397,7 @@ const handleAdminQrInput = async (value) => {
         history,
         staffBreakdown: Object.values(staffMap2).sort((a, b) => b.count - a.count),
         staffWorkDays,
+        staffTreatments,
       });
     } catch (e) {
       console.error('[fetchMonthlyReport]', e);
@@ -5396,6 +5471,57 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                       </div>
                     )}
                   </div>
+
+                  {/* 担当者別の施術一覧（最初は閉じておく） */}
+                  <details style={{ background: "white", borderRadius: 16, padding: "20px 24px", boxShadow: "0 2px 8px rgba(0,0,0,0.06)" }}>
+                    <summary style={{ fontSize: 14, fontWeight: 700, color: "#3a5a3a", cursor: "pointer" }}>👤 担当者別の施術一覧</summary>
+                    <div style={{ marginTop: 14 }}>
+                      {!monthlyReport.staffTreatments || monthlyReport.staffTreatments.error ? (
+                        <div style={{ color: "#e07070", fontSize: 13, textAlign: "center", padding: 20 }}>
+                          {monthlyReport.staffTreatments?.error || "施術一覧を読み込めませんでした"}。「更新」を押すと読み込み直します（上の売上の数字には影響しません）
+                        </div>
+                      ) : monthlyReport.staffTreatments.groups.length === 0 ? (
+                        <div style={{ color: "#aaa", fontSize: 13, textAlign: "center", padding: 20 }}>データなし</div>
+                      ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+                          {monthlyReport.staffTreatments.groups.map(g => (
+                            <div key={g.staff}>
+                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", fontSize: 13, fontWeight: 700, color: "#3a5a3a", marginBottom: 6 }}>
+                                <span>{g.staff}</span>
+                                <span style={{ fontSize: 12, color: "#7a9a7a" }}>{g.people}人 / {g.total}件</span>
+                              </div>
+                              <div style={{ overflowX: "auto" }}>
+                                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                                  <thead>
+                                    <tr style={{ background: "#f5f2ef" }}>
+                                      {["顧客番号","お名前","回数", ...Array.from({ length: monthlyReport.staffTreatments.maxVisits || 0 }, (_, i) => `${i + 1}回目`)].map(h => (
+                                        <th key={h} style={{ padding: "8px 14px", textAlign: h === "回数" ? "right" : "left", fontSize: 12, fontWeight: 700, color: "#7a9a7a", whiteSpace: "nowrap" }}>{h}</th>
+                                      ))}
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {g.rows.map(r => (
+                                      <tr key={r.key} style={{ borderTop: "1px solid #f0ebe4", background: r.count >= 3 ? "#FFF6E5" : undefined }}>
+                                        <td style={{ padding: "8px 14px", color: r.customerNumber === "未採番" ? "#aaa" : "#3a5a3a", whiteSpace: "nowrap" }}>{r.customerNumber}</td>
+                                        <td style={{ padding: "8px 14px", color: "#3a5a3a", whiteSpace: "nowrap" }}>{r.customerName}</td>
+                                        <td style={{ padding: "8px 14px", color: "#3a5a3a", textAlign: "right", whiteSpace: "nowrap" }}>{r.count}</td>
+                                        {Array.from({ length: monthlyReport.staffTreatments.maxVisits || 0 }, (_, i) => {
+                                          const d = r.dates[i];
+                                          return (
+                                            <td key={i} style={{ padding: "8px 14px", color: "#3a5a3a", whiteSpace: "nowrap" }}>{d ? `${parseInt(d.slice(5, 7))}/${parseInt(d.slice(8, 10))}` : ""}</td>
+                                          );
+                                        })}
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </details>
 
                 </div>
               );
