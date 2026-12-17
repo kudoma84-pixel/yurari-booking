@@ -190,6 +190,16 @@ const numericInputProps = {
 // 顧客番号（customers.customer_number は文字列。先頭0を保つため数値に変換しない）。
 // 未設定は NULL と空文字 '' の2通りがあるため、trim して空なら未設定として扱う。
 const customerNumberOf = (customer) => String(customer?.customer_number || "").trim();
+// 所要時間の選択肢（「予約を変更する」「予約を入れる」「所要時間を変える」で共通）
+const DURATION_OPTIONS = ["30分", "60分", "90分", "120分", "150分"];
+// 所要時間の表記をそろえる。データには「60分」「90」「0分」や NULL が混在するので、新しく保存する値は「◯分」にする。
+// 数字が無い・0 のときは「30分」
+const toDurationLabel = (v) => {
+  const n = parseInt(v, 10);
+  return n > 0 ? `${n}分` : "30分";
+};
+// 選択肢に無い長さ（例：45分のメニュー）でも、選択中の値がそのまま見えるように足す
+const durationOptionsFor = (value) => (!value || DURATION_OPTIONS.includes(value) ? DURATION_OPTIONS : [...DURATION_OPTIONS, value]);
 // カレンダーの予約カードのツールチップ（title）。メイン院・サブ院の予約カードはすべてこれを使う。
 // 内側の要素に別の title を付けると外側の title が出なくなるので、カードには title をこの1つだけ付けること。
 const bookingCardTitle = (booking) => [
@@ -382,6 +392,9 @@ export default function AdminPage() {
   const [directBookingFirstOnly, setDirectBookingFirstOnly] = useState("");
   const [isSavingDirectBooking, setIsSavingDirectBooking] = useState(false);
   const [isSavingChangeBooking, setIsSavingChangeBooking] = useState(false);
+  // 所要時間だけを変える（予約は作り直さず、お客様・管理画面への通知も出さない）。{ booking, value }
+  const [durationEditModal, setDurationEditModal] = useState(null);
+  const [isSavingDuration, setIsSavingDuration] = useState(false);
   const [directBookingProducts, setDirectBookingProducts] = useState([{ name: "", price: "", quantity: 1 }]);
   const [directBookingPayMethod, setDirectBookingPayMethod] = useState("cash");
   const [customerSearchResult, setCustomerSearchResult] = useState(null);
@@ -1571,6 +1584,63 @@ const handleAdminQrInput = async (value) => {
       setIsSavingChangeBooking(false);
     }
   };
+
+  // 所要時間だけを変える。saveChangeBooking と違い、予約を作り直さない（予約番号はそのまま）・
+  // 元の予約をキャンセルにしない・お客様への通知（notifyCustomerOfBooking）も管理画面の通知（admin_notifications）も出さない。
+  // bookings の course_duration を PATCH するだけ。
+  const saveBookingDuration = async () => {
+    if (isSavingDuration || !durationEditModal) return;
+    const { booking, value } = durationEditModal;
+    const newDuration = toDurationLabel(value);
+    if (newDuration === booking.course_duration) { setDurationEditModal(null); return; }
+    setIsSavingDuration(true);
+    try {
+      // 延ばした先に同じ担当の別の予約があれば、気づけるように確認する（重なっていても保存はできる）
+      if (booking.staff_id && booking.booking_date && booking.booking_time) {
+        const toMin = (t) => { const [h, m] = String(t || "").split(":").map(Number); return h * 60 + (m || 0); };
+        const start = toMin(booking.booking_time);
+        const end = start + parseInt(newDuration, 10);
+        let others = null;
+        try {
+          const res = await fetch(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${booking.store_id}&staff_id=eq.${booking.staff_id}&booking_date=eq.${booking.booking_date}&status=neq.cancelled&id=neq.${booking.id}&select=id,booking_time,course_duration,course_name,customers(name)`, { headers, cache: "no-store" });
+          const data = await res.json().catch(() => null);
+          if (res.ok && Array.isArray(data)) others = data;
+        } catch (e) {
+          console.error("[所要時間の変更] 重なりの確認に失敗しました", e);
+        }
+        if (others === null) {
+          if (!window.confirm("後ろの予約との重なりを確認できませんでした。\nこのまま所要時間を変更しますか？")) return;
+        } else {
+          // 相手の予約の長さはカレンダーと同じ数え方（bookingSpan）で見る
+          const overlaps = others
+            .filter(o => { const s = toMin(o.booking_time); return s < end && s + bookingSpan(o) * 30 > start; })
+            .sort((a, b) => toMin(a.booking_time) - toMin(b.booking_time));
+          if (overlaps.length > 0) {
+            const who = overlaps.map(o => { const m = toMin(o.booking_time); return `${o.customers?.name || "（お名前なし）"}様（${Math.floor(m / 60)}時${String(m % 60).padStart(2, "0")}分〜）`; }).join("、");
+            if (!window.confirm(`この時間に ${who}のご予約が入っています。\nそれでも所要時間を変更しますか？`)) return;
+          }
+        }
+      }
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${booking.id}`, {
+        method: "PATCH", headers: { ...headers, Prefer: "return=representation" },
+        body: JSON.stringify({ course_duration: newDuration }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !Array.isArray(data) || data.length === 0) {
+        alert("所要時間を変更できませんでした。\n" + (data ? JSON.stringify(data) : `ステータス：${res.status}`));
+        return;
+      }
+      setDurationEditModal(null);
+      setSelectedBooking(prev => (prev && prev.id === booking.id ? { ...prev, course_duration: newDuration } : prev));
+      fetchAll(selectedDate);
+      fetchSubAll(selectedDate);
+    } catch (e) {
+      console.error("[所要時間の変更] 保存に失敗しました", e);
+      alert("所要時間を変更できませんでした。通信状態を確認してください。");
+    } finally {
+      setIsSavingDuration(false);
+    }
+  };
   const addBlock = async () => {
     if (!blockModal) return;
     const d = formatDate(selectedDate);
@@ -2571,7 +2641,7 @@ const handleAdminQrInput = async (value) => {
           booking_date: bookingDate,
           booking_time: directBookingModal.time,
           course_name: course?.name || "",
-          course_duration: course?.duration || "30分",
+          course_duration: f.course_duration || toDurationLabel(course?.duration),
           staff_name: staff?.name || "",
           status: "confirmed",
           notes: f.notes || "",
@@ -4057,7 +4127,8 @@ const handleAdminQrInput = async (value) => {
                       const pool = directBookingStore === subStoreId ? subStaffMembers : staffMembers;
                       const c = courseMenus.find(c => c.id === courseId);
                       // カレンダーの列から入った担当がこのメニューを担当できなければ選択を外す
-                      setDirectBookingForm(f => ({ ...f, course_id: courseId, staff_id: c && f.staff_id && !canStaffHandleCourse(pool.find(s => s.id === f.staff_id), c) ? "" : f.staff_id }));
+                      // 所要時間はメニューを選ぶたびにそのメニューの長さへ戻す（長さが無いメニューは30分）
+                      setDirectBookingForm(f => ({ ...f, course_id: courseId, course_duration: c ? toDurationLabel(c.duration) : "", staff_id: c && f.staff_id && !canStaffHandleCourse(pool.find(s => s.id === f.staff_id), c) ? "" : f.staff_id }));
                     }} style={{ width: "100%", padding: "10px 16px", borderRadius: 10, border: "2px solid #e8ddd0", fontSize: 14, boxSizing: "border-box", background: "white" }}>
                       <option value="">選択してください</option>
                       {courseMenus.filter(c => c.is_active && c.category === directBookingCategory && (directBookingFirstOnly === "初回" ? c.is_first_only : !c.is_first_only)).sort((a, b) => a.sort_order - b.sort_order).map(c => <option key={c.id} value={c.id}>{c.name}（{c.duration} / ¥{c.price?.toLocaleString()}）</option>)}
@@ -4065,6 +4136,18 @@ const handleAdminQrInput = async (value) => {
                   )}
                 </div>
               )}
+              {/* 通常予約のみ: 所要時間（既定はメニューの長さ。カレンダーで占める枠の数になる） */}
+              {directBookingMode === "normal" && directBookingForm.course_id && (() => {
+                const value = directBookingForm.course_duration || toDurationLabel(courseMenus.find(c => c.id === directBookingForm.course_id)?.duration);
+                return (
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 700, color: "#5a9e7a", display: "block", marginBottom: 6 }}>所要時間</label>
+                    <select value={value} onChange={e => setDirectBookingForm(f => ({ ...f, course_duration: e.target.value }))} style={{ width: "100%", padding: "10px 16px", borderRadius: 10, border: "2px solid #e8ddd0", fontSize: 14, boxSizing: "border-box", background: "white" }}>
+                      {durationOptionsFor(value).map(d => <option key={d} value={d}>{d}</option>)}
+                    </select>
+                  </div>
+                );
+              })()}
               {/* 物販のみ: 担当スタッフ + 商品入力 */}
               {directBookingMode === "product" && (
                 <>
@@ -4204,6 +4287,10 @@ const handleAdminQrInput = async (value) => {
               ))}
             </div>
             <button onClick={() => { setChangeBookingModal(selectedBooking); setChangeBookingForm({ staff_id: selectedBooking.staff_id, course_id: selectedBooking.course_id, booking_date: selectedBooking.booking_date, booking_time: selectedBooking.booking_time, course_duration: selectedBooking.course_duration || "30分" }); fetchStaffMembers(); fetchCourseMenus(); }} style={{ width: "100%", padding: "10px", borderRadius: 10, border: "2px solid #5a9e7a", background: "white", color: "#5a9e7a", fontSize: 13, fontWeight: 700, cursor: "pointer", marginBottom: 6 }}>📝 予約を変更する</button>
+            {/* 所要時間だけを変える（予約番号はそのまま・お客様への通知なし）。物販のみの予約は長さを持たないので出さない */}
+            {selectedBooking.course_name !== "物販" && (
+              <button onClick={() => setDurationEditModal({ booking: selectedBooking, value: toDurationLabel(selectedBooking.course_duration) })} style={{ width: "100%", padding: "10px", borderRadius: 10, border: "2px solid #5a9e7a", background: "white", color: "#5a9e7a", fontSize: 13, fontWeight: 700, cursor: "pointer", marginBottom: 6 }}>⏱ 所要時間を変える</button>
+            )}
             <button onClick={() => { setSelectedBooking(null); setTab("checkout"); }} style={{ width: "100%", padding: "10px", borderRadius: 10, border: "none", background: "linear-gradient(135deg, #5a9e7a, #3a7a5a)", color: "white", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>💴 会計へ</button>          </div>
         </div>
       )}
@@ -6428,6 +6515,33 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                   {isSavingChangeBooking ? "変更中..." : "変更を確定する"}
                 </button>
                 <button onClick={() => { setChangeBookingModal(null); setChangeBookingForm({}); }}
+                  style={{ width: "100%", padding: "10px", borderRadius: 12, border: "2px solid #e8ddd0", background: "white", color: "#aaa", fontSize: 13, cursor: "pointer" }}>
+                  キャンセル
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {durationEditModal && (
+          <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.4)", zIndex: 1001, display: "flex", alignItems: "center", justifyContent: "center" }}>
+            <div style={{ background: "white", borderRadius: 20, padding: 28, width: 320, boxShadow: "0 8px 32px rgba(0,0,0,0.15)" }}>
+              <div style={{ fontSize: 16, fontWeight: 700, color: "#3a5a3a", marginBottom: 4 }}>⏱ 所要時間を変える</div>
+              <div style={{ fontSize: 12, color: "#888", marginBottom: 4 }}>{durationEditModal.booking.customers?.name || ""}様 {durationEditModal.booking.booking_date} {durationEditModal.booking.booking_time}</div>
+              <div style={{ fontSize: 11, color: "#aaa", marginBottom: 20 }}>予約番号はそのままで、お客様への通知は送りません</div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div>
+                  <div style={{ fontSize: 12, color: "#888", marginBottom: 4 }}>所要時間</div>
+                  <select value={durationEditModal.value} onChange={e => setDurationEditModal(m => m && { ...m, value: e.target.value })}
+                    style={{ width: "100%", padding: "10px 12px", borderRadius: 10, border: "2px solid #e8ddd0", fontSize: 13 }}>
+                    {durationOptionsFor(durationEditModal.value).map(d => <option key={d} value={d}>{d}</option>)}
+                  </select>
+                </div>
+                <button onClick={saveBookingDuration} disabled={isSavingDuration}
+                  style={{ width: "100%", padding: "14px", borderRadius: 12, border: "none", background: !isSavingDuration ? "#5a9e7a" : "#e8ddd0", color: "white", fontSize: 14, fontWeight: 700, cursor: !isSavingDuration ? "pointer" : "not-allowed" }}>
+                  {isSavingDuration ? "変更中..." : "変更を確定する"}
+                </button>
+                <button onClick={() => setDurationEditModal(null)} disabled={isSavingDuration}
                   style={{ width: "100%", padding: "10px", borderRadius: 12, border: "2px solid #e8ddd0", background: "white", color: "#aaa", fontSize: 13, cursor: "pointer" }}>
                   キャンセル
                 </button>
