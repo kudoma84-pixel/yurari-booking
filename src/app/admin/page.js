@@ -50,7 +50,7 @@ const NOMINEE_STAFFS = ["工藤昌彦", "久保田誠", "工藤浩哉", "工藤�
 
 // ===== 院長の新料金（適用開始日以降に初めて来院されたお客様）=====
 // 設定はここだけ。会計画面を開いたときに、次の3つをすべて満たす施術の行を新料金にする（指名料込みの金額）。
-//   (1) 担当が下の担当者  (2) お客様の初回来院日が適用開始日以降  (3) メニューが下の表にある
+//   (1) 担当が下の担当者  (2) 新規のお客様（適用開始日より前の来院の手がかりが無い。ownerPriceCheckOf）  (3) メニューが下の表にある
 // 1つでも満たさない・判定に失敗したときは、メニューの価格（従来どおり）のまま。
 // ★新料金をやめるときは、適用開始日を未来の日付（例 "2099-01-01"）に書き換えるだけでよい。
 const OWNER_NEW_PRICE_START = "2027-01-01";
@@ -76,7 +76,23 @@ const courseCheckoutItem = (course, booking, extra = {}) => {
   return { ...item, basePrice: price, courseMenuName: course.name, priceStaffId: booking?.staff_id || null, priceStaffName: booking?.staff_name || "" };
 };
 // 新料金の判定。3条件をすべて満たせば新料金の金額、1つでも満たさなければ null（＝メニューの価格のまま）。
-// check は会計画面を開いたときに1回だけ取った初回来院の情報。取れていない・失敗したときは null を返す。
+// check は会計画面を開いたときに1回だけ取った「新規のお客様か」の判定（ownerPriceCheckOf の結果）。取れていない・失敗したときは null を返す。
+// 「新規のお客様か」の判定。customer は customers の1行に、適用開始日より前の完了予約（bookings）と会計（payments）を埋め込んだもの。
+// 次の4つのどれか1つでも当てはまれば既存のお客様（従来どおり）。データの形がおかしいときも既存扱いにする。
+//   (1) 適用開始日より前の完了予約がある
+//   (2) 適用開始日より前の会計がある（売上計上日。無ければ created_at の日本時間の日付）
+//   (3) 顧客番号を持っている（来院した方にしか付かないため）
+//   (4) 顧客の登録日（created_at の日本時間の日付）が適用開始日より前
+const ownerPriceCheckOf = (customer) => {
+  if (!customer || !Array.isArray(customer.bookings) || !Array.isArray(customer.payments)) return { status: "error" };
+  const registered = jstDateOf(customer.created_at);
+  const reasons = [];
+  if (customer.bookings.some(b => !b.booking_date || b.booking_date < OWNER_NEW_PRICE_START)) reasons.push("prior_booking");
+  if (customer.payments.some(p => { const d = paymentSalesDate(p); return !d || d < OWNER_NEW_PRICE_START; })) reasons.push("prior_payment");
+  if (customerNumberOf(customer)) reasons.push("customer_number");
+  if (!registered || registered < OWNER_NEW_PRICE_START) reasons.push("registered_before");
+  return { status: "ok", isExistingCustomer: reasons.length > 0, reasons };
+};
 const ownerNewPriceFor = (item, check, salesDate) => {
   if (!item || item.type !== "course" || typeof item.basePrice !== "number") return null;
   if (!check || check.status !== "ok") return null;
@@ -85,11 +101,11 @@ const ownerNewPriceFor = (item, check, salesDate) => {
   // (3) メニュー（名前の完全一致）
   const menu = OWNER_NEW_PRICE_MENUS.find(m => m.name === item.courseMenuName);
   if (!menu) return null;
-  // (2) 初回来院日：最も古い完了予約の日。まだ無い方はこの会計の売上計上日。
-  //     両方あるときは早いほう（会計日を過去にさかのぼって付けた場合に、新規と誤って見なさないため）
-  const dates = [check.firstCompletedDate, salesDate].filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d || "")).sort();
-  if (dates.length === 0) return null;
-  if (dates[0] < OWNER_NEW_PRICE_START) return null;
+  // (2) 新規のお客様か：適用開始日より前の来院の手がかり（完了予約・会計・顧客番号・登録日）が1つも無いこと。
+  //     判定は loadOwnerPriceCheck で済ませ、ここでは結果だけを見る。手がかりがあれば従来どおり
+  if (check.isExistingCustomer !== false) return null;
+  //     この会計の売上計上日も適用開始日以降であること（会計日を過去にさかのぼって付けた場合は従来どおり）
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(salesDate || "") || salesDate < OWNER_NEW_PRICE_START) return null;
   return menu.price;
 };
 
@@ -370,8 +386,8 @@ export default function AdminPage() {
   const [checkoutPaymentMethods, setCheckoutPaymentMethods] = useState([{ method: "cash", amount: 0 }]);
   const [checkoutNote, setCheckoutNote] = useState("");
   const [checkoutSalesDate, setCheckoutSalesDate] = useState(""); // 売上計上日（payments.sales_date）
-  // 院長の新料金の判定に使う初回来院の情報（会計画面を開くときに1回だけ取る）。
-  // { bookingId, customerId, status: "loading" | "ok" | "error", firstCompletedDate }
+  // 院長の新料金の判定に使う「新規のお客様か」の情報（会計画面を開くときに1回だけ取る）。
+  // { bookingId, customerId, status: "loading" | "ok" | "error", isExistingCustomer, reasons }
   const [ownerPriceCheck, setOwnerPriceCheck] = useState(null);
   const ownerPriceReqRef = useRef(0);
   const [checkoutFreeProduct, setCheckoutFreeProduct] = useState({ name: "", price: "", quantity: 1 });
@@ -3386,7 +3402,8 @@ const handleAdminQrInput = async (value) => {
     await fetchSubMenus();
   };
 
-  // 院長の新料金：そのお客様の最も古い完了予約の日を1回だけ取る。
+  // 院長の新料金：「新規のお客様か」の判定に要る情報を、会計画面を開くときに1回のリクエストでまとめて取る。
+  // 顧客番号・登録日も、画面が持っている顧客情報（取得元によって項目が欠ける）ではなく、ここで顧客の行から取り直す。
   // 失敗したら status "error" にし、新料金は付けない（メニューの価格のまま）。
   const loadOwnerPriceCheck = async (booking) => {
     const req = ++ownerPriceReqRef.current;
@@ -3395,15 +3412,23 @@ const handleAdminQrInput = async (value) => {
     setOwnerPriceCheck({ ...base, status: "loading" });
     let result;
     try {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/bookings?customer_id=eq.${booking.customer_id}&status=eq.completed&select=booking_date&order=booking_date.asc.nullsfirst&limit=1`, { headers, cache: "no-store" });
+      const S = OWNER_NEW_PRICE_START;
+      // 適用開始日より前の完了予約は1件あれば足りる。会計は売上計上日が前のもの・売上計上日の無いもの（created_at で見る）を取る
+      const q = [
+        "select=id,customer_number,created_at,bookings(booking_date),payments(sales_date,created_at)",
+        `id=eq.${booking.customer_id}`,
+        "bookings.status=eq.completed", `bookings.booking_date=lt.${S}`, "bookings.limit=1",
+        `payments.or=(sales_date.lt.${S},sales_date.is.null)`, "payments.order=sales_date.asc.nullslast", "payments.limit=20",
+      ].join("&");
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/customers?${q}`, { headers, cache: "no-store" });
       const data = await res.json().catch(() => null);
-      if (!res.ok || !Array.isArray(data)) throw new Error(`bookings ${res.status}`);
-      // 日付の無い完了予約があると初回来院日が分からないので、判定できなかった扱いにする
-      if (data.length > 0 && !data[0].booking_date) throw new Error("完了予約の booking_date が空");
-      result = { status: "ok", firstCompletedDate: data[0]?.booking_date || null };
+      if (!res.ok || !Array.isArray(data)) throw new Error(`customers ${res.status} ${JSON.stringify(data)?.slice(0, 200)}`);
+      if (data.length !== 1) throw new Error(`顧客が見つかりません（${data.length}件）`);
+      result = ownerPriceCheckOf(data[0]);
+      if (result.status !== "ok") throw new Error("顧客の情報の形が想定と違います");
     } catch (e) {
-      console.error("[会計] 院長の新料金の判定に必要な初回来院日を取得できませんでした（メニューの価格のまま）", e);
-      result = { status: "error", firstCompletedDate: null };
+      console.error("[会計] 院長の新料金の判定に必要な情報を取得できませんでした（メニューの価格のまま）", e);
+      result = { status: "error" };
     }
     if (req !== ownerPriceReqRef.current) return; // 別の会計を開き直した
     setOwnerPriceCheck({ ...base, ...result });
@@ -6229,7 +6254,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                         return <div style={{ marginBottom: 12, fontSize: 11, color: "#aaa" }}>料金を確認しています…</div>;
                       }
                       if (candidate && ownerPriceCheck?.status === "error") {
-                        return <div style={{ marginBottom: 12, padding: "8px 12px", borderRadius: 10, background: "#fdf3e7", border: "1px solid #f0d9b5", fontSize: 12, color: "#a06000" }}>初回来院日を確認できなかったため、新料金の判定をせずメニューの価格にしています</div>;
+                        return <div style={{ marginBottom: 12, padding: "8px 12px", borderRadius: 10, background: "#fdf3e7", border: "1px solid #f0d9b5", fontSize: 12, color: "#a06000" }}>新規のお客様かどうかを確認できなかったため、新料金の判定をせずメニューの価格にしています</div>;
                       }
                       return null;
                     })()}
