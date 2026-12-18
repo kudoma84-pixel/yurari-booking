@@ -78,18 +78,18 @@ const courseCheckoutItem = (course, booking, extra = {}) => {
 // 新料金の判定。3条件をすべて満たせば新料金の金額、1つでも満たさなければ null（＝メニューの価格のまま）。
 // check は会計画面を開いたときに1回だけ取った「新規のお客様か」の判定（ownerPriceCheckOf の結果）。取れていない・失敗したときは null を返す。
 // 「新規のお客様か」の判定。customer は customers の1行に、適用開始日より前の完了予約（bookings）と会計（payments）を埋め込んだもの。
-// 次の4つのどれか1つでも当てはまれば既存のお客様（従来どおり）。データの形がおかしいときも既存扱いにする。
+// 次の3つのどれか1つでも当てはまれば既存のお客様（従来どおり）。データの形がおかしいときも既存扱いにする。
 //   (1) 適用開始日より前の完了予約がある
 //   (2) 適用開始日より前の会計がある（売上計上日。無ければ created_at の日本時間の日付）
-//   (3) 顧客番号を持っている（来院した方にしか付かないため）
 //   (4) 顧客の登録日（created_at の日本時間の日付）が適用開始日より前
+// 顧客番号では判定しない。番号は会計の確定時に付くので、新規のお客様も2回目から番号を持ち、従来料金に戻ってしまうため。
+// （紙の時代からのお客様は (4) の登録日で従来料金になる。既存のお客様を新規登録し直さないことは運用で守る）
 const ownerPriceCheckOf = (customer) => {
   if (!customer || !Array.isArray(customer.bookings) || !Array.isArray(customer.payments)) return { status: "error" };
   const registered = jstDateOf(customer.created_at);
   const reasons = [];
   if (customer.bookings.some(b => !b.booking_date || b.booking_date < OWNER_NEW_PRICE_START)) reasons.push("prior_booking");
   if (customer.payments.some(p => { const d = paymentSalesDate(p); return !d || d < OWNER_NEW_PRICE_START; })) reasons.push("prior_payment");
-  if (customerNumberOf(customer)) reasons.push("customer_number");
   if (!registered || registered < OWNER_NEW_PRICE_START) reasons.push("registered_before");
   return { status: "ok", isExistingCustomer: reasons.length > 0, reasons };
 };
@@ -3403,7 +3403,7 @@ const handleAdminQrInput = async (value) => {
   };
 
   // 院長の新料金：「新規のお客様か」の判定に要る情報を、会計画面を開くときに1回のリクエストでまとめて取る。
-  // 顧客番号・登録日も、画面が持っている顧客情報（取得元によって項目が欠ける）ではなく、ここで顧客の行から取り直す。
+  // 登録日は画面が持っている顧客情報に入っていないので、ここで顧客の行から取る。
   // 失敗したら status "error" にし、新料金は付けない（メニューの価格のまま）。
   const loadOwnerPriceCheck = async (booking) => {
     const req = ++ownerPriceReqRef.current;
@@ -3415,7 +3415,7 @@ const handleAdminQrInput = async (value) => {
       const S = OWNER_NEW_PRICE_START;
       // 適用開始日より前の完了予約は1件あれば足りる。会計は売上計上日が前のもの・売上計上日の無いもの（created_at で見る）を取る
       const q = [
-        "select=id,customer_number,created_at,bookings(booking_date),payments(sales_date,created_at)",
+        "select=id,created_at,bookings(booking_date),payments(sales_date,created_at)",
         `id=eq.${booking.customer_id}`,
         "bookings.status=eq.completed", `bookings.booking_date=lt.${S}`, "bookings.limit=1",
         `payments.or=(sales_date.lt.${S},sales_date.is.null)`, "payments.order=sales_date.asc.nullslast", "payments.limit=20",
