@@ -1,10 +1,12 @@
 import { NextResponse } from "next/server";
-import { checkAdminStore, isAdminStoreConfigured } from "../../_lib/admin-auth";
+import {
+  checkAdminStore, isAdminStoreConfigured, ADMIN_COOKIE, adminCookieOptions, createAdminToken, adminStoreFromRequest,
+} from "../../_lib/admin-auth";
 
 export const dynamic = "force-dynamic";
 
 // 管理画面のログイン。院とパスワードをサーバー側で環境変数と照合する。
-// 成功 { ok: true } / 不一致 401。
+// 成功 { ok: true } / 不一致 401。成功したら、ログイン済みの印（署名付きCookie・12時間）も発行する。
 //
 // 総当たり対策：同一IPの失敗回数を数え、一定回数を超えたら応答を遅らせる。
 // サーバーレスのインスタンスごとのメモリなので厳密ではないが、手早い連打は十分に鈍らせられる。
@@ -67,5 +69,22 @@ export async function POST(request) {
   }
 
   failures.delete(ip);
-  return NextResponse.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+  const response = NextResponse.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+  const token = createAdminToken(store);
+  if (token) response.cookies.set(ADMIN_COOKIE, token, adminCookieOptions);
+  else console.error("[admin/login] NEXTAUTH_SECRET が未設定のため、ログイン済みのCookieを発行できません（LINE送信が使えません）");
+  return response;
+}
+
+// ログイン済みか（Cookie が有効か）の確認。管理画面を開いたときと、一斉送信の前に使う。
+export async function GET(request) {
+  const ok = !!adminStoreFromRequest(request);
+  return NextResponse.json({ ok }, { status: ok ? 200 : 401, headers: { "Cache-Control": "no-store" } });
+}
+
+// ログアウト
+export async function DELETE() {
+  const response = NextResponse.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+  response.cookies.set(ADMIN_COOKIE, "", { ...adminCookieOptions, maxAge: 0 });
+  return response;
 }

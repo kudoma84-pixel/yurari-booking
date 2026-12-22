@@ -531,7 +531,18 @@ const [monthShiftOffDates, setMonthShiftOffDates] = useState(new Set());
     const expire = localStorage.getItem('yurari_admin_expire');
     if (storeId && expire && Date.now() < parseInt(expire)) {
       const user = ADMIN_USERS.find(u => u.id === storeId);
-      if (user) { setLoggedIn(true); setCurrentStore(user); }
+      if (user) {
+        setLoggedIn(true); setCurrentStore(user);
+        // サーバー側のログイン（Cookie）が無い・期限切れなら、LINE送信ができないのでログインし直してもらう。
+        // 通信エラーのときは判断できないので、そのままにする
+        fetch("/api/admin/login", { cache: "no-store" }).then(r => {
+          if (r.status !== 401) return;
+          if (passwordRef.current) return; // 確認中にログインし直した場合
+          localStorage.removeItem('yurari_admin_store'); localStorage.removeItem('yurari_admin_expire');
+          setLoggedIn(false); setCurrentStore(null); setSelectedStore(user.id);
+          setError("安全のため、もう一度ログインしてください");
+        }).catch(() => {});
+      }
     }
   }, []);
   const popoverRef = useRef(null);
@@ -577,6 +588,33 @@ const [monthShiftOffDates, setMonthShiftOffDates] = useState(new Set());
     } finally {
       loggingInRef.current = false;
     }
+  };
+
+  // ── LINE送信（/api/send-line は管理画面にログインしているときだけ使える） ──
+  // ログインの有効期限（12時間）が切れていたら、この画面でログインしたときのパスワードで1回だけ取り直す（画面を開いたままの場合）。
+  const renewAdminSession = async () => {
+    if (!passwordRef.current || !currentStore) return false;
+    try {
+      const r = await fetch("/api/admin/login", {
+        method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
+        body: JSON.stringify({ store: currentStore.id, password: passwordRef.current }),
+      });
+      return r.ok;
+    } catch { return false; }
+  };
+  const ADMIN_EXPIRED_MESSAGE = "ログインの有効期限が切れているため、LINEを送れませんでした。\nログアウトして、もう一度ログインしてください。";
+  // 送れたら "ok"、ログイン切れなら "expired"（alert も出す。送れていないのに気づけない状態を防ぐ）、それ以外の失敗は "error"
+  const postSendLine = async (to, text) => {
+    const send = () => fetch("/api/send-line", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to, messages: [{ type: "text", text }] }),
+    });
+    let r = await send();
+    if (r.status === 401 && await renewAdminSession()) r = await send();
+    if (r.status === 401) { alert(ADMIN_EXPIRED_MESSAGE); return "expired"; }
+    if (!r.ok) { console.error("LINE送信エラー:", r.status); return "error"; }
+    return "ok";
   };
 
   const formatDate = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
@@ -2840,14 +2878,15 @@ const handleAdminQrInput = async (value) => {
 
   const sendLineReply = async () => {
     if (!selectedLineUser || !lineReplyText) return;
-    await fetch("/api/send-line", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        to: selectedLineUser.line_user_id,
-        messages: [{ type: "text", text: lineReplyText }],
-      }),
-    });
+    // 送れなかったときは「送信済み」として記録せず、入力した文章も残す
+    try {
+      const result = await postSendLine(selectedLineUser.line_user_id, lineReplyText);
+      if (result === "error") alert("メッセージを送れませんでした。");
+      if (result !== "ok") return;
+    } catch {
+      alert("通信エラーでメッセージを送れませんでした。");
+      return;
+    }
     await fetch(`${SUPABASE_URL}/rest/v1/line_messages`, {
       method: "POST",
       headers,
@@ -2908,10 +2947,7 @@ const handleAdminQrInput = async (value) => {
       const tel = storeId === "toda" ? "048-287-3318" : "048-762-8333";
       const text = `【${title}】\n\n${c.name || ""} 様\n${body}\n\nご不明な点は${storeName}（${tel}）までご連絡ください。\n整体院 癒楽里 ${storeName}`;
       if (method === "line") {
-        await fetch("/api/send-line", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ to: c.line_user_id, messages: [{ type: "text", text }] }),
-        });
+        await postSendLine(c.line_user_id, text);
       } else if (method === "email") {
         const esc = (v) => String(v).replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
         await fetch("/api/send-email", {
@@ -2932,6 +2968,9 @@ const handleAdminQrInput = async (value) => {
     if (!notifyTitle || !notifyBody) return;
     setNotifySending(true);
     try {
+      // ログインが切れていたら、1通も送らずに止める（途中で止まると、誰に送れたか分からなくなるため）
+      const session = await fetch("/api/admin/login", { cache: "no-store" });
+      if (session.status === 401 && !(await renewAdminSession())) { alert(ADMIN_EXPIRED_MESSAGE); return; }
       // 対象顧客を取得
       let targetCustomers = [];
       if (notifyTarget === "all") {
@@ -2968,16 +3007,7 @@ const handleAdminQrInput = async (value) => {
         if (viaLine) {
           const lineUserId = customer.line_user_id;
           console.log("lineUserId:", lineUserId);
-          if (lineUserId) {
-            await fetch("/api/send-line", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                to: lineUserId,
-                messages: [{ type: "text", text: `【${notifyTitle}】\n\n${notifyBody}` }],
-              }),
-            });
-          }
+          if (lineUserId) await postSendLine(lineUserId, `【${notifyTitle}】\n\n${notifyBody}`);
         }
         // メール送信
         if (viaEmail) {
@@ -5359,7 +5389,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                 </div>
               )}
             </div>
-            <button onClick={() => { localStorage.removeItem('yurari_admin_store'); localStorage.removeItem('yurari_admin_expire'); setLoggedIn(false); setCurrentStore(null); setPassword(""); }} style={{ padding: "8px 16px", borderRadius: 10, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 13, cursor: "pointer" }}>ログアウト</button>
+            <button onClick={() => { fetch("/api/admin/login", { method: "DELETE" }).catch(() => {}); localStorage.removeItem('yurari_admin_store'); localStorage.removeItem('yurari_admin_expire'); setLoggedIn(false); setCurrentStore(null); setPassword(""); }} style={{ padding: "8px 16px", borderRadius: 10, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 13, cursor: "pointer" }}>ログアウト</button>
           </div>        </div>
       </div>
 

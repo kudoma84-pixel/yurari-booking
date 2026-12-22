@@ -253,7 +253,7 @@ function AppInner({ entry = "src" }) {
   // /signup の完了画面：LIFFで開かれていて、まだ公式LINEを友だち追加していなければ「友だち追加」のボタンを出す。
   // LINEで登録された方には、公式LINEから登録完了のメッセージを1通送る（sendSignupWelcome）。
   // 送信は友だち判定（friendFlag）とは切り離し、LIFFの準備や getFriendship の成否にかかわらず最初に呼ぶ。
-  // 友だちでない方への送信は /api/send-line が失敗を返すだけで、画面は完了のまま（その方には公式LINEのあいさつが届く）
+  // 友だちでない方への送信は /api/signup-welcome が失敗を返すだけで、画面は完了のまま（その方には公式LINEのあいさつが届く）
   useEffect(() => {
     if (!isSignup || screen !== "complete") return;
     sendSignupWelcome(); // 送る条件・1回だけの判定は sendSignupWelcome の中。例外は中で握りつぶす
@@ -275,40 +275,22 @@ function AppInner({ entry = "src" }) {
   }, [screen]);
   // 登録完了のメッセージ（/signup だけ）。送るのは次をすべて満たすときの1回だけ：
   //   完了画面・画面1で「LINEではじめる」を選んだ（notificationMethod が "line"）・LINE連携が済んだ（signupResult.lineLinked）・
-  //   localStorage に yurari_line_user_id がある（公式LINEの友だちかどうかは条件にしない。友だちでなければ送信が失敗するだけ）
+  //   サーバー側で本人のLINEを確認できる（公式LINEの友だちかどうかは条件にしない。友だちでなければ送信が失敗するだけ）
   // 完了画面の useEffect は再実行されることがあるので、signupWelcomeSentRef で二重送信を防ぐ。
-  // 送り方は予約確定のLINE通知と同じ（/api/send-line）。失敗しても画面は完了のまま
+  // 送信は /api/signup-welcome（宛先・本文はサーバーが決める）。失敗しても画面は完了のまま
   const signupWelcomeSentRef = useRef(false);
   const sendSignupWelcome = async () => {
     if (!isSignup || signupWelcomeSentRef.current) return;
     if (notificationMethod !== "line" || !signupResult?.lineLinked) return;
-    let lineUserId = null;
-    try { lineUserId = localStorage.getItem('yurari_line_user_id'); } catch {}
-    if (!lineUserId) return;
     signupWelcomeSentRef.current = true; // 送る前に立てる（送信中に再実行されても二重に送らない）
-    // 本文は3通り：
-    //   すでにLINE連携がお済みの方（line_already）… 何もしていないので「登録・連携が完了しました」とは言わない
-    //   カウンセリングシートが未記入のまま完了した初めての方 … シートの案内を入れる（URLは予約完了の案内と同じ組み立て方）
-    //   それ以外 … リマインドの一文を入れる
-    const intakeWebUrl = "https://yurari-booking.vercel.app/mypage/monshin";
-    const intakeLineUrl = process.env.NEXT_PUBLIC_LIFF_ID_MYPAGE ? "https://liff.line.me/" + process.env.NEXT_PUBLIC_LIFF_ID_MYPAGE + "/monshin" : intakeWebUrl;
-    const needsIntake = signupResult.kind === "new" && !!signupResult.intakeLater;
-    const text = signupResult.kind === "line_already"
-      ? "整体院 癒楽里 です。\n\n"
-        + "すでにご登録・LINE連携はお済みです。\nご予約・ご変更は下のメニューからどうぞ。"
-      : needsIntake
-      ? "ご登録ありがとうございます。\n整体院 癒楽里 です。\n\n"
-        + "LINEとの連携が完了しました。\n次回からこのトークからご予約いただけます。\n\n"
-        + "ご来院前に、カウンセリングシート（約5分）の\nご記入をお願いしております。\n▶ " + intakeLineUrl + "\n\n"
-        + "ご予約・ご変更は下のメニューからどうぞ。\nご不明な点は、このトークにお送りください。"
-      : "ご登録ありがとうございます。\n整体院 癒楽里 です。\n\n"
-        + "LINEとの連携が完了しました。\n次回からこのトークからご予約いただけます。\n\n"
-        + "ご予約・ご変更は下のメニューからどうぞ。\n前日にはリマインドをお送りします。\nご不明な点は、このトークにお送りください。";
+    // 画面からは種類だけを送る。宛先（本人のLINE）と本文は /api/signup-welcome がサーバー側で決める
+    const kind = signupResult.kind === "line_already" ? "line_already"
+      : signupResult.kind === "new" && signupResult.intakeLater ? "intake" : "linked";
     try {
-      await fetch("/api/send-line", {
+      await fetch("/api/signup-welcome", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ to: lineUserId, messages: [{ type: "text", text }] }),
+        body: JSON.stringify({ kind }),
       });
     } catch (e) {
       console.error("[signup] 登録完了のLINEメッセージの送信に失敗しました", e);
@@ -1061,6 +1043,8 @@ function AppInner({ entry = "src" }) {
           match: customerMatchRef.current,
           bookings: bookingBodies,
           change_booking_id: changeBookingId || null,
+          // LINEで受け取る方には、予約の登録後にサーバーが確定のLINEを送る（宛先と本文はサーバーが決める）
+          ...(notificationMethod === "line" ? { notify: "line" } : {}),
           // /first で同意した版と時刻（LINEで既存の方と分かった場合など、登録APIを通らない方の分をここで保存する）。/src では送らない
           ...(termsAgreement ? { terms: termsAgreement } : {}),
         }),
@@ -1091,7 +1075,6 @@ function AppInner({ entry = "src" }) {
       // 初めての方（問診票が未記入・来院実績なし）には、カウンセリングシートの事前記入を案内する
       const intakeInvite = "初めてご来院の方へ：カウンセリングシートを事前にご記入いただくと、当日スムーズにご案内できます（約5分）。";
       const intakeWebUrl = "https://yurari-booking.vercel.app/mypage/monshin";
-      const intakeLineUrl = process.env.NEXT_PUBLIC_LIFF_ID_MYPAGE ? "https://liff.line.me/" + process.env.NEXT_PUBLIC_LIFF_ID_MYPAGE + "/monshin" : intakeWebUrl;
       const needsIntake = createData?.needs_intake === true;
       // 元の予約のキャンセルは booking-create が新しい予約の登録成功後に行う
       if (changeBookingId && !createData?.change_cancelled) console.error("元の予約のキャンセルに失敗しました");
@@ -1120,24 +1103,8 @@ function AppInner({ entry = "src" }) {
       if (notificationMethod === "line") {
         // LINEで送れなかったとき（友だちでない・ブロック中・送信先のLINE IDが無いなど）は、メールアドレスがあれば同じ予約内容をメールで送る。
         // メールの件名・本文は、メールを選んだ方への予約確定メールと同じ
-        const liffLineUserId = localStorage.getItem('yurari_line_user_id');
-        let lineOk = false;
-        if (liffLineUserId) {
-          try {
-            const lineRes = await fetch("/api/send-line", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                to: liffLineUserId,
-                messages: [{ type: "text", text: "ご予約が確定しました！\n\n予約番号：" + num + "\n店舗：整体院 癒楽里 " + storeName + "\n日時：" + formatDate(date) + " " + time + "\nコース：" + course.name + "\n担当：" + staff.name + "\n\nご来院をお待ちしております。" + (needsIntake ? "\n\n" + intakeInvite + "\n▶ " + intakeLineUrl : "") }],
-              }),
-            });
-            lineOk = lineRes.ok;
-            if (!lineOk) console.error("LINE送信エラー:", lineRes.status);
-          } catch (lineErr) {
-            console.error("LINE送信エラー:", lineErr);
-          }
-        }
+        // LINEの送信は booking-create がサーバー側で行い、送れたかどうかを line_sent で返す
+        const lineOk = createData?.line_sent === true;
         if (!lineOk && profile.email) {
           try {
             await sendBookingMail();

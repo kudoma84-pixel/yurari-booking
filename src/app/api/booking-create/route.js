@@ -5,7 +5,8 @@ import {
 import { canStaffHandleCourse } from "../../_lib/staff-eligibility";
 import { isWithinShift } from "../../_lib/shift-hours";
 import { canCustomerModify, fetchDeadlineSettings, deadlinePassedBody } from "../_lib/modify-deadline";
-import { customersNeedingIntake, createCustomerToken } from "../_lib/intake";
+import { customersNeedingIntake, createCustomerToken, storeName, INTAKE_INVITE_TEXT, monshinUrlForLine } from "../_lib/intake";
+import { pushLine } from "../_lib/server";
 import { TERMS_VERSION, TERMS_CANCEL_DEADLINE, termsToSave } from "../../_lib/terms";
 import { formatDeadlineTime } from "../../_lib/store-contacts";
 
@@ -167,7 +168,7 @@ export async function POST(request) {
   } catch {
     return NextResponse.json({ error: "invalid JSON" }, { status: 400 });
   }
-  const { customer_id, tel, match, bookings, change_booking_id, terms } = payload || {};
+  const { customer_id, tel, match, bookings, change_booking_id, terms, notify } = payload || {};
 
   const lineUserId = await verifiedLineUserId(request);
 
@@ -230,12 +231,14 @@ export async function POST(request) {
   if (pairs.some((p) => typeof p.course_id !== "string" || !isSafeId(p.course_id) || typeof p.staff_id !== "string" || !isSafeId(p.staff_id))) {
     return fail(400, "予約内容が不正です", { ...log, reason: "course_or_staff_missing" });
   }
+  let courseRows = [];
+  let staffRows = [];
   try {
     const courseIds = [...new Set(pairs.map((p) => p.course_id))].join(",");
     const staffIds = [...new Set(pairs.map((p) => p.staff_id))].join(",");
-    const [courseRows, staffRows] = await Promise.all([
-      sbFetch(headers, `course_menus?id=in.(${courseIds})&select=id,category,exclusive_staff_id`),
-      sbFetch(headers, `staff_members?id=in.(${staffIds})&select=id,categories`),
+    [courseRows, staffRows] = await Promise.all([
+      sbFetch(headers, `course_menus?id=in.(${courseIds})&select=id,name,category,exclusive_staff_id`),
+      sbFetch(headers, `staff_members?id=in.(${staffIds})&select=id,name,categories`),
     ]);
     for (const p of pairs) {
       const course = Array.isArray(courseRows) ? courseRows.find((r) => String(r.id) === p.course_id) : null;
@@ -504,9 +507,32 @@ export async function POST(request) {
     }
   }
 
-  console.log("[booking-create] 予約登録", JSON.stringify({ customer_id: c.id, booking_id: b1.id, booking2_id: booking2Id, change_cancelled: changeCancelled, needs_intake: needsIntake, intake_token: !!intakeToken }));
+  // ── 予約確定（変更も同じ）のLINE通知 ──
+  // 画面からは「LINEで受け取る」（notify: "line"）だけを受け取り、宛先と本文はすべてここで決める。
+  //   宛先 … サーバーで検証済みの、いま操作している方のLINE。無ければ予約したお客様の登録済みのLINE
+  //   本文 … 決まった文面。コース名・担当名も画面から届いた文字ではなくDBの名前を使う
+  // 送れなかったとき（友だちでない・ブロック中など）は line_sent: false を返し、画面が確定メールに切り替える。
+  let lineSent = false;
+  if (notify === "line") {
+    const lineTo = lineUserId || c.line_user_id;
+    if (lineTo) {
+      const course = (courseRows || []).find((r) => String(r.id) === pairs[0].course_id);
+      const staff = (staffRows || []).find((r) => String(r.id) === pairs[0].staff_id);
+      const number = /^YR-\d{1,12}$/.test(first.booking_number || "") ? first.booking_number : "";
+      const text = "ご予約が確定しました！\n\n"
+        + (number ? "予約番号：" + number + "\n" : "")
+        + "店舗：整体院 癒楽里 " + storeName(first.store_id)
+        + "\n日時：" + first.booking_date + " " + first.booking_time
+        + "\nコース：" + (course?.name || "") + "\n担当：" + (staff?.name || "")
+        + "\n\nご来院をお待ちしております。"
+        + (needsIntake ? "\n\n" + INTAKE_INVITE_TEXT + "\n▶ " + monshinUrlForLine() : "");
+      lineSent = (await pushLine(lineTo, [{ type: "text", text }], "booking-create")).ok;
+    }
+  }
+
+  console.log("[booking-create] 予約登録", JSON.stringify({ line_sent: notify === "line" ? lineSent : null, customer_id: c.id, booking_id: b1.id, booking2_id: booking2Id, change_cancelled: changeCancelled, needs_intake: needsIntake, intake_token: !!intakeToken }));
   return NextResponse.json({
-    ok: true, customer_id: c.id, booking_id: b1.id, booking2_id: booking2Id, change_cancelled: changeCancelled, needs_intake: needsIntake,
+    ok: true, customer_id: c.id, booking_id: b1.id, booking2_id: booking2Id, change_cancelled: changeCancelled, needs_intake: needsIntake, line_sent: lineSent,
     ...(intakeToken ? { intake_token: intakeToken } : {}),
   });
 }

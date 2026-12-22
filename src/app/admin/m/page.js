@@ -537,7 +537,7 @@ export default function AdminMobilePage() {
   if (store === undefined) return <div style={S.page} />;
   if (!store) return <LoginView onLogin={setStore} />;
 
-  const logout = () => { clearLogin(); setStore(null); setTab("bookings"); };
+  const logout = () => { fetch("/api/admin/login", { method: "DELETE" }).catch(() => {}); clearLogin(); setStore(null); setTab("bookings"); };
 
   return (
     <div style={S.page}>
