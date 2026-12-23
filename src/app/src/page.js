@@ -1043,8 +1043,8 @@ function AppInner({ entry = "src" }) {
           match: customerMatchRef.current,
           bookings: bookingBodies,
           change_booking_id: changeBookingId || null,
-          // LINEで受け取る方には、予約の登録後にサーバーが確定のLINEを送る（宛先と本文はサーバーが決める）
-          ...(notificationMethod === "line" ? { notify: "line" } : {}),
+          // 予約確定の知らせの受け取り方。予約の登録後にサーバーが送る（宛先と本文はサーバーが決める）
+          notify: notificationMethod === "line" || notificationMethod === "email" ? notificationMethod : "none",
           // /first で同意した版と時刻（LINEで既存の方と分かった場合など、登録APIを通らない方の分をここで保存する）。/src では送らない
           ...(termsAgreement ? { terms: termsAgreement } : {}),
         }),
@@ -1073,46 +1073,10 @@ function AppInner({ entry = "src" }) {
         return;
       }
       // 初めての方（問診票が未記入・来院実績なし）には、カウンセリングシートの事前記入を案内する
-      const intakeInvite = "初めてご来院の方へ：カウンセリングシートを事前にご記入いただくと、当日スムーズにご案内できます（約5分）。";
-      const intakeWebUrl = "https://yurari-booking.vercel.app/mypage/monshin";
       const needsIntake = createData?.needs_intake === true;
       // 元の予約のキャンセルは booking-create が新しい予約の登録成功後に行う
       if (changeBookingId && !createData?.change_cancelled) console.error("元の予約のキャンセルに失敗しました");
-      const storeName = store.id === "minamiurawa" ? "南浦和本院" : "戸田院";
-      // 予約確定（変更も同じ）のメール。メールを選んだ方と、LINEで送れなかった方（下）の両方に使う。
-      // /api/send-email が失敗を返したら例外にする（以前は応答を見ていなかった）
-      const sendBookingMail = async () => {
-        const res = await fetch("/api/send-email", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            to: profile.email,
-            subject: "ご予約確定のお知らせ｜整体院 癒楽里",
-            html: "<div style='font-family:sans-serif;max-width:600px;margin:0 auto;padding:20px;'><h2 style='color:#3a5a3a;'>ご予約確定のお知らせ</h2><p>" + profile.name + " 様</p><p>ご予約が確定しました。</p><div style='background:#f9f6f2;border-radius:8px;padding:16px;margin:20px 0;'><table style='width:100%;border-collapse:collapse;'><tr><td style='padding:6px 0;color:#7a9a7a;width:120px;'>予約番号</td><td style='padding:6px 0;'>" + num + "</td></tr><tr><td style='padding:6px 0;color:#7a9a7a;'>店舗</td><td style='padding:6px 0;'>整体院 癒楽里 " + storeName + "</td></tr><tr><td style='padding:6px 0;color:#7a9a7a;'>日時</td><td style='padding:6px 0;'>" + formatDate(date) + " " + time + "</td></tr><tr><td style='padding:6px 0;color:#7a9a7a;'>コース</td><td style='padding:6px 0;'>" + course.name + "</td></tr><tr><td style='padding:6px 0;color:#7a9a7a;'>担当</td><td style='padding:6px 0;'>" + staff.name + "</td></tr></table></div><p>ご来院をお待ちしております。</p>" + (needsIntake ? "<div style='background:#fff8ec;border:1px solid #f0d58a;border-radius:8px;padding:14px 16px;margin:20px 0;font-size:13px;color:#555;'>" + intakeInvite + "<br>▶ <a href='" + intakeWebUrl + "' style='color:#3a5a3a;font-weight:bold;'>" + intakeWebUrl + "</a></div>" : "") + "<div style='background:#f0f8f4;border-radius:8px;padding:14px 16px;margin:20px 0;font-size:13px;color:#555;'>📱 スマホのホーム画面に「癒楽里」のアイコンを置くと、予約・マイページがアプリのようにすぐ開けます。<br><a href='https://yurari-booking.vercel.app/app-guide' style='color:#3a5a3a;font-weight:bold;'>追加のしかたはこちら</a></div><p style='color:#aaa;font-size:12px;'>整体院 癒楽里</p></div>",
-          }),
-        });
-        if (!res.ok) throw new Error("send-email " + res.status);
-      };
-      if (profile.email && notificationMethod === "email") {
-        try {
-          await sendBookingMail();
-        } catch (mailErr) {
-          console.error("メール送信エラー:", mailErr);
-        }
-      }
-      if (notificationMethod === "line") {
-        // LINEで送れなかったとき（友だちでない・ブロック中・送信先のLINE IDが無いなど）は、メールアドレスがあれば同じ予約内容をメールで送る。
-        // メールの件名・本文は、メールを選んだ方への予約確定メールと同じ
-        // LINEの送信は booking-create がサーバー側で行い、送れたかどうかを line_sent で返す
-        const lineOk = createData?.line_sent === true;
-        if (!lineOk && profile.email) {
-          try {
-            await sendBookingMail();
-          } catch (mailErr) {
-            console.error("LINEで送れなかった分のメール送信エラー:", mailErr);
-          }
-        }
-      }
+      // 予約確定のLINE・メール（LINEで送れなかったときのメールへの切り替えも）は booking-create がサーバー側で送る
       // 管理画面への通知は booking-create がサーバー側で行う
       setIntakeToken(needsIntake && typeof createData?.intake_token === "string" && createData.intake_token ? createData.intake_token : null);
       setIntakeView("form");

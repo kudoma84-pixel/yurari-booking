@@ -590,7 +590,7 @@ const [monthShiftOffDates, setMonthShiftOffDates] = useState(new Set());
     }
   };
 
-  // ── LINE送信（/api/send-line は管理画面にログインしているときだけ使える） ──
+  // ── お客様への送信（/api/send-line・/api/send-email は管理画面にログインしているときだけ使える） ──
   // ログインの有効期限（12時間）が切れていたら、この画面でログインしたときのパスワードで1回だけ取り直す（画面を開いたままの場合）。
   const renewAdminSession = async () => {
     if (!passwordRef.current || !currentStore) return false;
@@ -602,20 +602,22 @@ const [monthShiftOffDates, setMonthShiftOffDates] = useState(new Set());
       return r.ok;
     } catch { return false; }
   };
-  const ADMIN_EXPIRED_MESSAGE = "ログインの有効期限が切れているため、LINEを送れませんでした。\nログアウトして、もう一度ログインしてください。";
+  const ADMIN_EXPIRED_MESSAGE = "ログインの有効期限が切れているため、お客様への通知を送れませんでした。\nログアウトして、もう一度ログインしてください。";
   // 送れたら "ok"、ログイン切れなら "expired"（alert も出す。送れていないのに気づけない状態を防ぐ）、それ以外の失敗は "error"
-  const postSendLine = async (to, text) => {
-    const send = () => fetch("/api/send-line", {
+  const postSend = async (url, payload) => {
+    const send = () => fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ to, messages: [{ type: "text", text }] }),
+      body: JSON.stringify(payload),
     });
     let r = await send();
     if (r.status === 401 && await renewAdminSession()) r = await send();
     if (r.status === 401) { alert(ADMIN_EXPIRED_MESSAGE); return "expired"; }
-    if (!r.ok) { console.error("LINE送信エラー:", r.status); return "error"; }
+    if (!r.ok) { console.error("送信エラー:", url, r.status); return "error"; }
     return "ok";
   };
+  const postSendLine = (to, text) => postSend("/api/send-line", { to, messages: [{ type: "text", text }] });
+  const postSendEmail = (to, subject, html) => postSend("/api/send-email", { to, subject, html });
 
   const formatDate = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
   // PostgRESTのフィルタ式を壊す記号を除去してから encodeURIComponent する
@@ -2950,14 +2952,8 @@ const handleAdminQrInput = async (value) => {
         await postSendLine(c.line_user_id, text);
       } else if (method === "email") {
         const esc = (v) => String(v).replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
-        await fetch("/api/send-email", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            to: c.email,
-            subject: `${title}｜整体院 癒楽里`,
-            html: `<div style='font-family:sans-serif;max-width:600px;margin:0 auto;padding:20px;'><h2 style='color:#3a5a3a;'>${esc(title)}</h2><p>${esc(c.name || "")} 様</p><p>${esc(body)}</p><p>ご不明な点は${storeName}（${tel}）までご連絡ください。</p><p style='color:#aaa;font-size:12px;'>整体院 癒楽里 ${storeName}</p></div>`,
-          }),
-        });
+        await postSendEmail(c.email, `${title}｜整体院 癒楽里`,
+          `<div style='font-family:sans-serif;max-width:600px;margin:0 auto;padding:20px;'><h2 style='color:#3a5a3a;'>${esc(title)}</h2><p>${esc(c.name || "")} 様</p><p>${esc(body)}</p><p>ご不明な点は${storeName}（${tel}）までご連絡ください。</p><p style='color:#aaa;font-size:12px;'>整体院 癒楽里 ${storeName}</p></div>`);
       }
     } catch (e) {
       console.error("お客様への通知に失敗しました:", e);
@@ -3011,15 +3007,8 @@ const handleAdminQrInput = async (value) => {
         }
         // メール送信
         if (viaEmail) {
-          await fetch("/api/send-email", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              to: customer.email,
-              subject: notifyTitle,
-              html: `<div style='font-family:sans-serif;padding:20px;'><h2>${notifyTitle}</h2><p>${notifyBody.replace(/\n/g, '<br>')}</p></div>`,
-            }),
-          });
+          await postSendEmail(customer.email, notifyTitle,
+            `<div style='font-family:sans-serif;padding:20px;'><h2>${notifyTitle}</h2><p>${notifyBody.replace(/\n/g, '<br>')}</p></div>`);
         }
 
       }

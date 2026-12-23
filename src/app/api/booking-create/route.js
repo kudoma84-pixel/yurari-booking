@@ -5,8 +5,10 @@ import {
 import { canStaffHandleCourse } from "../../_lib/staff-eligibility";
 import { isWithinShift } from "../../_lib/shift-hours";
 import { canCustomerModify, fetchDeadlineSettings, deadlinePassedBody } from "../_lib/modify-deadline";
-import { customersNeedingIntake, createCustomerToken, storeName, INTAKE_INVITE_TEXT, monshinUrlForLine } from "../_lib/intake";
-import { pushLine } from "../_lib/server";
+import { waitUntil } from "@vercel/functions";
+import { customersNeedingIntake, createCustomerToken } from "../_lib/intake";
+import { pushLine, sendEmail } from "../_lib/server";
+import { bookingLineText, bookingMailHtml, BOOKING_MAIL_SUBJECT } from "../_lib/booking-notice";
 import { TERMS_VERSION, TERMS_CANCEL_DEADLINE, termsToSave } from "../../_lib/terms";
 import { formatDeadlineTime } from "../../_lib/store-contacts";
 
@@ -197,7 +199,7 @@ export async function POST(request) {
   let c;
   let fromMypage = null;
   try {
-    const rows = await sbFetch(headers, `customers?id=eq.${encodeURIComponent(customer_id)}&select=id,name,tel,line_user_id,is_deleted`);
+    const rows = await sbFetch(headers, `customers?id=eq.${encodeURIComponent(customer_id)}&select=id,name,tel,email,line_user_id,notification_method,is_deleted`);
     if (!Array.isArray(rows) || rows.length !== 1) {
       return fail(409, "お客様情報が確認できませんでした", { ...log, server_hits: Array.isArray(rows) ? rows.length : null });
     }
@@ -507,32 +509,38 @@ export async function POST(request) {
     }
   }
 
-  // ── 予約確定（変更も同じ）のLINE通知 ──
-  // 画面からは「LINEで受け取る」（notify: "line"）だけを受け取り、宛先と本文はすべてここで決める。
-  //   宛先 … サーバーで検証済みの、いま操作している方のLINE。無ければ予約したお客様の登録済みのLINE
+  // ── 予約確定（変更も同じ）の通知 ──
+  // 画面からは受け取り方（notify: "line" | "email" | "none"）だけを受け取り、宛先と本文はすべてここで決める。
+  //   LINEの宛先 … サーバーで検証済みの、いま操作している方のLINE。無ければ予約したお客様の登録済みのLINE
+  //   メールの宛先 … 予約したお客様の登録済みのメールアドレス
   //   本文 … 決まった文面。コース名・担当名も画面から届いた文字ではなくDBの名前を使う
-  // 送れなかったとき（友だちでない・ブロック中など）は line_sent: false を返し、画面が確定メールに切り替える。
+  // LINEで送れなかったとき（友だちでない・ブロック中など）は、同じ内容をメールで送る。
+  // notify が無いのは、この変更より前に開いた画面。その画面からの送信はログイン確認で止まるので、登録済みの連絡方法で送る。
+  const method = notify === undefined ? c.notification_method : notify;
   let lineSent = false;
-  if (notify === "line") {
-    const lineTo = lineUserId || c.line_user_id;
-    if (lineTo) {
-      const course = (courseRows || []).find((r) => String(r.id) === pairs[0].course_id);
-      const staff = (staffRows || []).find((r) => String(r.id) === pairs[0].staff_id);
-      const number = /^YR-\d{1,12}$/.test(first.booking_number || "") ? first.booking_number : "";
-      const text = "ご予約が確定しました！\n\n"
-        + (number ? "予約番号：" + number + "\n" : "")
-        + "店舗：整体院 癒楽里 " + storeName(first.store_id)
-        + "\n日時：" + first.booking_date + " " + first.booking_time
-        + "\nコース：" + (course?.name || "") + "\n担当：" + (staff?.name || "")
-        + "\n\nご来院をお待ちしております。"
-        + (needsIntake ? "\n\n" + INTAKE_INVITE_TEXT + "\n▶ " + monshinUrlForLine() : "");
-      lineSent = (await pushLine(lineTo, [{ type: "text", text }], "booking-create")).ok;
+  let mailQueued = false;
+  if (method === "line" || method === "email") {
+    const notice = {
+      name: c.name || "",
+      number: /^YR-\d{1,12}$/.test(first.booking_number || "") ? first.booking_number : "",
+      storeId: first.store_id, date: first.booking_date, time: first.booking_time,
+      course: (courseRows || []).find((r) => String(r.id) === pairs[0].course_id)?.name || "",
+      staff: (staffRows || []).find((r) => String(r.id) === pairs[0].staff_id)?.name || "",
+      needsIntake,
+    };
+    const lineTo = method === "line" ? lineUserId || c.line_user_id : null;
+    if (lineTo) lineSent = (await pushLine(lineTo, [{ type: "text", text: bookingLineText(notice) }], "booking-create")).ok;
+    if (!lineSent && c.email) {
+      // 予約完了の画面を待たせないよう、応答のあとで送る（失敗しても予約は成立しているのでログのみ）
+      mailQueued = true;
+      waitUntil(sendEmail({ to: c.email, subject: BOOKING_MAIL_SUBJECT, html: bookingMailHtml(notice) })
+        .catch((e) => console.error("[booking-create] 予約確定メールの送信に失敗", b1.id, e.message)));
     }
   }
 
-  console.log("[booking-create] 予約登録", JSON.stringify({ line_sent: notify === "line" ? lineSent : null, customer_id: c.id, booking_id: b1.id, booking2_id: booking2Id, change_cancelled: changeCancelled, needs_intake: needsIntake, intake_token: !!intakeToken }));
+  console.log("[booking-create] 予約登録", JSON.stringify({ notify: method || null, line_sent: lineSent, mail_queued: mailQueued, customer_id: c.id, booking_id: b1.id, booking2_id: booking2Id, change_cancelled: changeCancelled, needs_intake: needsIntake, intake_token: !!intakeToken }));
   return NextResponse.json({
-    ok: true, customer_id: c.id, booking_id: b1.id, booking2_id: booking2Id, change_cancelled: changeCancelled, needs_intake: needsIntake, line_sent: lineSent,
+    ok: true, customer_id: c.id, booking_id: b1.id, booking2_id: booking2Id, change_cancelled: changeCancelled, needs_intake: needsIntake,
     ...(intakeToken ? { intake_token: intakeToken } : {}),
   });
 }
