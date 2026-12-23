@@ -1,9 +1,8 @@
 "use client";
 import React, { useState, useEffect, useRef } from "react";
 import { useSearchParams } from "next/navigation";
+import { DB_URL, dbFetch, setAdminDbHooks } from "../_lib/db";
 
-const SUPABASE_URL = "https://pbjekdzmvjqhqbbrzbfk.supabase.co";
-const SUPABASE_KEY = "sb_publishable_I_98PawL-eNS__SZa0DlPA_80VwFUZc";
 const GREEN = "#2d6a4f";
 const LIGHT_GREEN = "#52b788";
 const ORANGE = "#e07b39";
@@ -46,11 +45,28 @@ function CheckinPageInner() {
   const inputRef = useRef(null);
 
   const headers = {
-    apikey: SUPABASE_KEY,
-    Authorization: "Bearer " + SUPABASE_KEY,
     "Content-Type": "application/json",
     Prefer: "return=representation",
   };
+
+  // ログインの有効期限（12時間）が切れたら、この画面で入れたパスワードで1回だけ取り直す。だめならログイン画面へ戻す
+  useEffect(() => {
+    setAdminDbHooks({
+      renew: async () => {
+        if (!password || !currentStore) return false;
+        const r = await fetch("/api/admin/login", {
+          method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
+          body: JSON.stringify({ store: currentStore.id, password }),
+        });
+        return r.ok;
+      },
+      onExpired: () => {
+        if (currentStore) setSelectedStore(currentStore.id);
+        setLoggedIn(false);
+        setError("安全のため、もう一度ログインしてください");
+      },
+    });
+  });
 
   // 自動ログイン
   useEffect(() => {
@@ -96,8 +112,8 @@ function CheckinPageInner() {
 
   const fetchTodayReceived = async () => {
     const today = formatDate(new Date());
-    const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=eq.${today}&status=in.(received,treatment_done)&select=*,customers(name)&order=booking_time.asc`,
+    const res = await dbFetch(
+      `${DB_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=eq.${today}&status=in.(received,treatment_done)&select=*,customers(name)&order=booking_time.asc`,
       { headers }
     );
     const data = await res.json();
@@ -142,18 +158,18 @@ function CheckinPageInner() {
     // 顧客IDまたは会員番号で顧客を検索
     let customer = null;
     // まずIDで検索
-    const resId = await fetch(
-      `${SUPABASE_URL}/rest/v1/customers?id=eq.${identifier}&select=*`,
-      { headers: { apikey: SUPABASE_KEY, Authorization: "Bearer " + SUPABASE_KEY } }
+    const resId = await dbFetch(
+      `${DB_URL}/rest/v1/customers?id=eq.${identifier}&select=*`,
+      { headers }
     );
     const dataId = await resId.json();
     if (dataId && dataId.length > 0) {
       customer = dataId[0];
     } else {
       // 会員番号で検索
-      const resNum = await fetch(
-        `${SUPABASE_URL}/rest/v1/customers?customer_number=eq.${identifier}&select=*`,
-        { headers: { apikey: SUPABASE_KEY, Authorization: "Bearer " + SUPABASE_KEY } }
+      const resNum = await dbFetch(
+        `${DB_URL}/rest/v1/customers?customer_number=eq.${identifier}&select=*`,
+        { headers }
       );
       const dataNum = await resNum.json();
       if (dataNum && dataNum.length > 0) customer = dataNum[0];
@@ -167,9 +183,9 @@ function CheckinPageInner() {
 
     // 本日の予約を検索
     const today = formatDate(new Date());
-    const resBooking = await fetch(
-      `${SUPABASE_URL}/rest/v1/bookings?customer_id=eq.${customer.id}&booking_date=eq.${today}&status=eq.confirmed&order=booking_time.asc&limit=1`,
-      { headers: { apikey: SUPABASE_KEY, Authorization: "Bearer " + SUPABASE_KEY } }
+    const resBooking = await dbFetch(
+      `${DB_URL}/rest/v1/bookings?customer_id=eq.${customer.id}&booking_date=eq.${today}&status=eq.confirmed&order=booking_time.asc&limit=1`,
+      { headers }
     );
     const bookings = await resBooking.json();
 
@@ -185,11 +201,16 @@ function CheckinPageInner() {
     // 受付の時点で番号が無いのは正常なので、番号の有無にかかわらずそのまま受け付ける。
 
     // 受付済みに更新
-    await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${booking.id}`, {
+    const resPatch = await dbFetch(`${DB_URL}/rest/v1/bookings?id=eq.${booking.id}`, {
       method: "PATCH",
       headers,
       body: JSON.stringify({ status: "received" }),
     });
+    if (!resPatch.ok) {
+      setCheckinResult({ status: "error", message: "受付できませんでした。もう一度読み取ってください" });
+      setTimeout(() => setCheckinResult(null), 4000);
+      return;
+    }
 
     await completeCheckin(customer, booking);
   };

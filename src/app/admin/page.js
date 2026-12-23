@@ -5,9 +5,8 @@ import { canStaffHandleCourse } from "../_lib/staff-eligibility";
 import { isWithinShift, hhmm } from "../_lib/shift-hours";
 import { dbTimeIso, toJstDate } from "../_lib/db-time";
 import { NewIntakeButton, IntakeCustomerSection, IntakeCardMark, intakeLabelFor } from "./IntakePanels";
+import { DB_URL, dbFetch, setAdminDbHooks } from "./_lib/db";
 
-const SUPABASE_URL = "https://pbjekdzmvjqhqbbrzbfk.supabase.co";
-const SUPABASE_KEY = "sb_publishable_I_98PawL-eNS__SZa0DlPA_80VwFUZc";
 
 const STORES = [
   { id: "minamiurawa", name: "南浦和本院" },
@@ -145,14 +144,7 @@ const fetchAllRows = async (url, headers, label = "fetchAllRows") => {
   let total = null;
   try {
     while (true) {
-      const res = await fetch(url, {
-        headers: {
-          ...headers,
-          "Prefer": "count=exact",
-          "Range-Unit": "items",
-          "Range": `${offset}-${offset + STEP - 1}`,
-        },
-      });
+      const res = await dbFetch(`${url}&offset=${offset}&limit=${STEP}`, { headers: { ...headers, "Prefer": "count=exact" } });
       if (!res.ok) { console.error(`[${label}] 取得に失敗`, res.status); return null; }
       const data = await res.json();
       if (!Array.isArray(data)) { console.error(`[${label}] 応答が配列でない`, data); return null; }
@@ -277,7 +269,7 @@ const bookingCardTitle = (booking) => [
 // （以前は失敗すると [] をセットしていたため、金券・顧客・シフトなどが「0件」に見えて誤った操作につながった）
 async function fetchJsonArray(url, headers, label = "一覧の取得") {
   try {
-    const res = await fetch(url, { headers, cache: "no-store" });
+    const res = await dbFetch(url, { headers, cache: "no-store" });
     const data = await res.json().catch(() => null);
     if (!res.ok || !Array.isArray(data)) {
       console.error(`[管理画面] ${label}に失敗しました`, res.status, JSON.stringify(data)?.slice(0, 200));
@@ -555,8 +547,6 @@ const [monthShiftOffDates, setMonthShiftOffDates] = useState(new Set());
   const dayRef = useRef(null);
 
   const headers = {
-    "apikey": SUPABASE_KEY,
-    "Authorization": `Bearer ${SUPABASE_KEY}`,
     "Content-Type": "application/json",
     "Prefer": "return=representation",
   };
@@ -578,7 +568,7 @@ const [monthShiftOffDates, setMonthShiftOffDates] = useState(new Set());
       });
       const data = await r.json().catch(() => ({}));
       if (r.ok && data.ok) {
-        setLoggedIn(true); setCurrentStore(user); setError("");
+        setLoggedIn(true); setCurrentStore(user); setError(""); setReloginOpen(false);
         localStorage.setItem('yurari_admin_store', user.id);
         localStorage.setItem('yurari_admin_expire', Date.now() + 12 * 60 * 60 * 1000);
       }
@@ -602,6 +592,26 @@ const [monthShiftOffDates, setMonthShiftOffDates] = useState(new Set());
       return r.ok;
     } catch { return false; }
   };
+  // DBの読み書き（中継API）でログイン切れになったときも、同じ方法で1回だけ取り直す。
+  // 取り直せなければ、入力中の内容を消さないよう、いまの画面の上にログインの窓を出す
+  const [reloginOpen, setReloginOpen] = useState(false);
+  const [reloginPassword, setReloginPassword] = useState("");
+  const [reloginError, setReloginError] = useState("");
+  useEffect(() => { setAdminDbHooks({ renew: renewAdminSession, onExpired: () => setReloginOpen(true) }); });
+  const handleRelogin = async () => {
+    if (!reloginPassword || !currentStore) return;
+    try {
+      const r = await fetch("/api/admin/login", {
+        method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
+        body: JSON.stringify({ store: currentStore.id, password: reloginPassword }),
+      });
+      if (!r.ok) { setReloginError(r.status === 401 ? "パスワードが違います" : "ログインできませんでした。時間をおいてお試しください"); return; }
+      localStorage.setItem('yurari_admin_store', currentStore.id);
+      localStorage.setItem('yurari_admin_expire', Date.now() + 12 * 60 * 60 * 1000);
+      setPassword(reloginPassword);
+      setReloginPassword(""); setReloginError(""); setReloginOpen(false);
+    } catch { setReloginError("通信エラーでログインできませんでした"); }
+  };
   const ADMIN_EXPIRED_MESSAGE = "ログインの有効期限が切れているため、お客様への通知を送れませんでした。\nログアウトして、もう一度ログインしてください。";
   // 送れたら "ok"、ログイン切れなら "expired"（alert も出す。送れていないのに気づけない状態を防ぐ）、それ以外の失敗は "error"
   const postSend = async (url, payload) => {
@@ -624,8 +634,8 @@ const [monthShiftOffDates, setMonthShiftOffDates] = useState(new Set());
   const sanitizeSearch = (s) => String(s ?? "").replace(/[(),.*"\\]/g, " ").trim();
   const fetchTodayReceived = async () => {
   const today = formatDate(new Date());
-  const res = await fetch(
-    `${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=eq.${today}&status=in.(received,treatment_done)&select=*,customers(name)&order=booking_time.asc`,
+  const res = await dbFetch(
+    `${DB_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=eq.${today}&status=in.(received,treatment_done)&select=*,customers(name)&order=booking_time.asc`,
     { headers }
   );
   const data = await res.json();
@@ -642,12 +652,12 @@ const handleAdminQrInput = async (value) => {
   }
   const identifier = match[1];
   let customer = null;
-  const resId = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${identifier}&select=*`, { headers });
+  const resId = await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${identifier}&select=*`, { headers });
   const dataId = await resId.json();
   if (dataId && dataId.length > 0) {
     customer = dataId[0];
   } else {
-    const resNum = await fetch(`${SUPABASE_URL}/rest/v1/customers?customer_number=eq.${identifier}&select=*`, { headers });
+    const resNum = await dbFetch(`${DB_URL}/rest/v1/customers?customer_number=eq.${identifier}&select=*`, { headers });
     const dataNum = await resNum.json();
     if (dataNum && dataNum.length > 0) customer = dataNum[0];
   }
@@ -657,8 +667,8 @@ const handleAdminQrInput = async (value) => {
     return;
   }
   const today = formatDate(new Date());
-  const resBooking = await fetch(
-    `${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&customer_id=eq.${customer.id}&booking_date=eq.${today}&status=eq.confirmed&order=booking_time.asc&limit=1`,
+  const resBooking = await dbFetch(
+    `${DB_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&customer_id=eq.${customer.id}&booking_date=eq.${today}&status=eq.confirmed&order=booking_time.asc&limit=1`,
     { headers }
   );
   const bookingData = await resBooking.json();
@@ -668,7 +678,7 @@ const handleAdminQrInput = async (value) => {
     return;
   }
   const booking = bookingData[0];
-  await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${booking.id}`, {
+  await dbFetch(`${DB_URL}/rest/v1/bookings?id=eq.${booking.id}`, {
     method: "PATCH", headers,
     body: JSON.stringify({ status: "received" }),
   });
@@ -684,7 +694,7 @@ const handleAdminQrInput = async (value) => {
     const d = formatDate(date);
     const key = `${currentStore.id}_${d}`;
     try {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=eq.${d}&select=*,customers(name,tel,kana,email,line_user_id,customer_number)`, { headers, cache: "no-store" });
+      const res = await dbFetch(`${DB_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=eq.${d}&select=*,customers(name,tel,kana,email,line_user_id,customer_number)`, { headers, cache: "no-store" });
       const data = await res.json().catch(() => null);
       if (!res.ok || !Array.isArray(data)) throw new Error(`bookings ${res.status} ${JSON.stringify(data)?.slice(0, 200)}`);
       bookingsKeyRef.current = key;
@@ -709,13 +719,13 @@ const handleAdminQrInput = async (value) => {
   const fetchCompletedBookings = async (dateStr) => {
     const d = dateStr || formatDate(new Date());
     // 会計済みは売上計上日（sales_date）で絞る。日報と同じ基準なので合計が一致する。
-    const pRes = await fetch(`${SUPABASE_URL}/rest/v1/payments?store_id=eq.${currentStore.id}&${salesDateRangeFilter(d, d)}&select=*,payment_methods(method,amount)&order=created_at.asc`, { headers });
+    const pRes = await dbFetch(`${DB_URL}/rest/v1/payments?store_id=eq.${currentStore.id}&${salesDateRangeFilter(d, d)}&select=*,payment_methods(method,amount)&order=created_at.asc`, { headers });
     const payments = await pRes.json();
     if (!Array.isArray(payments)) { setCompletedBookings([]); return; }
     const bookingIds = [...new Set(payments.map(p => p.booking_id).filter(Boolean))];
     const bookingMap = {};
     if (bookingIds.length > 0) {
-      const bRes = await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=in.(${bookingIds.join(",")})&select=*,customers(name,tel)`, { headers });
+      const bRes = await dbFetch(`${DB_URL}/rest/v1/bookings?id=in.(${bookingIds.join(",")})&select=*,customers(name,tel)`, { headers });
       const bData = await bRes.json();
       if (Array.isArray(bData)) bData.forEach(b => { bookingMap[b.id] = b; });
     }
@@ -723,7 +733,7 @@ const handleAdminQrInput = async (value) => {
       // 明細を読めなかったときは null にする（空配列にすると、会計取り消しで「ポイント加算の対象外だった」と誤判定してポイントを戻さない）
       let piData = null;
       try {
-        const piRes = await fetch(`${SUPABASE_URL}/rest/v1/payment_items?payment_id=eq.${payment.id}&select=*`, { headers });
+        const piRes = await dbFetch(`${DB_URL}/rest/v1/payment_items?payment_id=eq.${payment.id}&select=*`, { headers });
         if (piRes.ok) piData = await piRes.json();
       } catch (e) {
         console.error("[会計一覧] 明細を読み込めませんでした", payment.id, e);
@@ -745,7 +755,7 @@ const handleAdminQrInput = async (value) => {
     const issuedHereFilter = `notes=in.${encodeURIComponent(`(${issueMarks.map(a => `"${checkoutIssueNotes(a, booking.id)}"`).join(",")})`)}`;
     // この会計で発行した金券のうち、別の会計ですでに使われたもの（③）を、何かを削除・変更する前に確認する。
     // 確認できなかったときは「他で使われた金券なし」とみなさず、取り消しそのものを中止する。
-    const issuedUsed = await fetchJsonArray(`${SUPABASE_URL}/rest/v1/gift_tickets?${issuedHereFilter}&status=eq.used&select=id,booking_id`, headers, "会計取り消し：金券の使用状況の確認");
+    const issuedUsed = await fetchJsonArray(`${DB_URL}/rest/v1/gift_tickets?${issuedHereFilter}&status=eq.used&select=id,booking_id`, headers, "会計取り消し：金券の使用状況の確認");
     if (issuedUsed === null) {
       alert("金券の使用状況を確認できませんでした。取り消しを中止しました。\nもう一度お試しください");
       return;
@@ -779,7 +789,7 @@ const handleAdminQrInput = async (value) => {
     // ポイントを1点戻す。ポイントが付かない会計（物販のみ・施術がしきい値以下）は加算していないので戻さない。
     // 明細が読めていない場合は従来どおり戻す。
     const pointWasAdded = Array.isArray(booking.paymentItems) ? isPointEligibleItems(booking.paymentItems) : true;
-    const req = (url, init) => async () => (await fetch(url, init)).ok;
+    const req = (url, init) => async () => (await dbFetch(url, init)).ok;
     // 金券の削除・戻しで、対象になった枚数を数える（取り消しのログ用）。
     // headers は Prefer: return=representation なので、応答に対象の行が返る。
     // 枚数を読めなくても取り消しそのものは止めない（その枚数は null で記録する）。
@@ -787,7 +797,7 @@ const handleAdminQrInput = async (value) => {
     // ログ用に、取り消し前の金券の状態を控える（読むだけ。読めなくても取り消しは続ける）
     const ticketStateBefore = booking.customer_id ? await captureGiftTicketState(booking.customer_id) : null;
     const reqCount = (key, url, init) => async () => {
-      const res = await fetch(url, init);
+      const res = await dbFetch(url, init);
       if (!res.ok) return false;
       try {
         const rows = await res.json();
@@ -799,29 +809,29 @@ const handleAdminQrInput = async (value) => {
     };
     const steps = [
       ...(booking.payment ? [
-        { label: "会計の明細の削除", run: req(`${SUPABASE_URL}/rest/v1/payment_items?payment_id=eq.${booking.payment.id}`, { method: "DELETE", headers }) },
-        { label: "会計の支払い方法の削除", run: req(`${SUPABASE_URL}/rest/v1/payment_methods?payment_id=eq.${booking.payment.id}`, { method: "DELETE", headers }) },
-        { label: "会計そのものの削除", run: req(`${SUPABASE_URL}/rest/v1/payments?id=eq.${booking.payment.id}`, { method: "DELETE", headers }) },
+        { label: "会計の明細の削除", run: req(`${DB_URL}/rest/v1/payment_items?payment_id=eq.${booking.payment.id}`, { method: "DELETE", headers }) },
+        { label: "会計の支払い方法の削除", run: req(`${DB_URL}/rest/v1/payment_methods?payment_id=eq.${booking.payment.id}`, { method: "DELETE", headers }) },
+        { label: "会計そのものの削除", run: req(`${DB_URL}/rest/v1/payments?id=eq.${booking.payment.id}`, { method: "DELETE", headers }) },
       ] : []),
       // ①
-      { label: "この会計で発行した未使用の金券の削除", run: reqCount("deleted_unused", `${SUPABASE_URL}/rest/v1/gift_tickets?${issuedHereFilter}&status=eq.active`, { method: "DELETE", headers }) },
-      { label: "この会計で発行した未使用の金券（発行元の記録がない古い金券）の削除", run: reqCount("deleted_unused_legacy", `${SUPABASE_URL}/rest/v1/gift_tickets?booking_id=eq.${booking.id}&checkout_action=in.(${issueMarks.join(",")})&notes=is.null&status=eq.active`, { method: "DELETE", headers }) },
+      { label: "この会計で発行した未使用の金券の削除", run: reqCount("deleted_unused", `${DB_URL}/rest/v1/gift_tickets?${issuedHereFilter}&status=eq.active`, { method: "DELETE", headers }) },
+      { label: "この会計で発行した未使用の金券（発行元の記録がない古い金券）の削除", run: reqCount("deleted_unused_legacy", `${DB_URL}/rest/v1/gift_tickets?booking_id=eq.${booking.id}&checkout_action=in.(${issueMarks.join(",")})&notes=is.null&status=eq.active`, { method: "DELETE", headers }) },
       // ②（④より先に行う）
-      { label: "この会計で発行して、この会計で使った金券の削除", run: reqCount("deleted_used_here", `${SUPABASE_URL}/rest/v1/gift_tickets?${issuedHereFilter}&booking_id=eq.${booking.id}&status=eq.used`, { method: "DELETE", headers }) },
+      { label: "この会計で発行して、この会計で使った金券の削除", run: reqCount("deleted_used_here", `${DB_URL}/rest/v1/gift_tickets?${issuedHereFilter}&booking_id=eq.${booking.id}&status=eq.used`, { method: "DELETE", headers }) },
       // ④
-      { label: "この会計で使った金券を未使用に戻す", run: reqCount("restored", `${SUPABASE_URL}/rest/v1/gift_tickets?booking_id=eq.${booking.id}&status=eq.used`, {
+      { label: "この会計で使った金券を未使用に戻す", run: reqCount("restored", `${DB_URL}/rest/v1/gift_tickets?booking_id=eq.${booking.id}&status=eq.used`, {
         method: "PATCH", headers,
         body: JSON.stringify({ status: "active", used_at: null, booking_id: null }),
       }) },
-      { label: "予約を会計前（施術済み）に戻す", run: req(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${booking.id}`, { method: "PATCH", headers, body: JSON.stringify({ status: "treatment_done", completed_at: null }) }) },
+      { label: "予約を会計前（施術済み）に戻す", run: req(`${DB_URL}/rest/v1/bookings?id=eq.${booking.id}`, { method: "PATCH", headers, body: JSON.stringify({ status: "treatment_done", completed_at: null }) }) },
       ...(booking.customer_id && pointWasAdded ? [
         { label: "ポイントを1戻す", run: async () => {
-          const ptRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${booking.customer_id}&select=points`, { headers });
+          const ptRes = await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${booking.customer_id}&select=points`, { headers });
           if (!ptRes.ok) return false;
           const ptData = await ptRes.json();
           if (!Array.isArray(ptData)) return false;
           if (ptData[0] && ptData[0].points > 0) {
-            return (await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${booking.customer_id}`, { method: "PATCH", headers, body: JSON.stringify({ points: ptData[0].points - 1 }) })).ok;
+            return (await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${booking.customer_id}`, { method: "PATCH", headers, body: JSON.stringify({ points: ptData[0].points - 1 }) })).ok;
           }
           return true;
         } },
@@ -928,7 +938,7 @@ const handleAdminQrInput = async (value) => {
     const patch = isStaged
       ? { booking_date: targetDateStr, booking_time: targetTime, staff_id: targetStaffId, staff_name: targetStaff?.name }
       : { booking_time: targetTime, staff_id: targetStaffId, staff_name: targetStaff?.name };
-    await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${booking.id}`, {
+    await dbFetch(`${DB_URL}/rest/v1/bookings?id=eq.${booking.id}`, {
       method: "PATCH", headers,
       body: JSON.stringify(patch),
     });
@@ -979,7 +989,7 @@ const handleAdminQrInput = async (value) => {
     if (!window.confirm(`${customerName}さんの予約を\n${targetStaff.name} ${dispDate} ${targetTime}（${targetStoreName}）に変更しますか？`)) return;
     const patch = { store_id: targetStoreId, staff_id: targetStaff.id, staff_name: targetStaff.name, booking_time: targetTime };
     if (booking.isStaged) patch.booking_date = dateStr;
-    await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${booking.id}`, {
+    await dbFetch(`${DB_URL}/rest/v1/bookings?id=eq.${booking.id}`, {
       method: "PATCH", headers,
       body: JSON.stringify(patch),
     });
@@ -991,7 +1001,7 @@ const handleAdminQrInput = async (value) => {
 
   const fetchTodayBookings = async (dateStr) => {
     const d = dateStr || formatDate(new Date());
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=eq.${d}&select=*,customers(name,tel)&order=booking_time.asc`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=eq.${d}&select=*,customers(name,tel)&order=booking_time.asc`, { headers });
     const data = await res.json();
     setTodayBookings(Array.isArray(data) ? data : []);
   };
@@ -1085,7 +1095,7 @@ const handleAdminQrInput = async (value) => {
 
   const findDuplicates = async () => {
     // 全顧客を分割取得する（1,000人目以降の顧客どうしの重複も見つけるため）
-    const data = await fetchAllRows(`${SUPABASE_URL}/rest/v1/customers?is_deleted=eq.false&select=id,name,tel,email,line_user_id,customer_number,points&order=id.asc`, headers, "findDuplicates");
+    const data = await fetchAllRows(`${DB_URL}/rest/v1/customers?is_deleted=eq.false&select=id,name,tel,email,line_user_id,customer_number,points&order=id.asc`, headers, "findDuplicates");
     if (data === null) {
       alert("顧客の読み込みに失敗したため、重複検出を中止しました。ページを再読み込みしてからもう一度お試しください。");
       return;
@@ -1114,24 +1124,31 @@ const handleAdminQrInput = async (value) => {
     setShowDuplicates(true);
   };
 
+  // 顧客の統合・完全削除（DB側の処理）を呼ぶ。成功なら null、失敗なら画面に出す理由を返す。
+  // 応答が { ok: true } のときだけ成功とみなす（失敗したのに「完了」と出さないため）
+  const customerRpcRef = useRef(false);
+  const runCustomerRpc = async (name, params) => {
+    if (customerRpcRef.current) return "前の処理が終わるまでお待ちください。";
+    customerRpcRef.current = true;
+    try {
+      const res = await dbFetch(`${DB_URL}/rest/v1/rpc/${name}`, { method: "POST", headers, body: JSON.stringify(params) });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok === true) return null;
+      console.error(`[${name}] 失敗`, res.status, data?.code, data?.message);
+      return data?.code === "PGRST202" ? "データベース側の準備がまだ済んでいません。" : "時間をおいて、もう一度お試しください。";
+    } catch (e) {
+      console.error(`[${name}] 失敗`, e);
+      return "通信エラーのため結果を確認できませんでした。画面を開き直して、お客様の一覧を確認してください。";
+    } finally {
+      customerRpcRef.current = false;
+    }
+  };
+
   const mergeCustomers = async (targetId, sourceId) => {
     if (!window.confirm("2つの顧客を統合します。統合元は削除されます。よいですか？")) return;
-    await fetch(`${SUPABASE_URL}/rest/v1/bookings?customer_id=eq.${sourceId}`, { method: "PATCH", headers, body: JSON.stringify({ customer_id: targetId }) });
-    await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?customer_id=eq.${sourceId}`, { method: "PATCH", headers, body: JSON.stringify({ customer_id: targetId }) });
-    await fetch(`${SUPABASE_URL}/rest/v1/notifications?customer_id=eq.${sourceId}`, { method: "PATCH", headers, body: JSON.stringify({ customer_id: targetId }) });
-    await fetch(`${SUPABASE_URL}/rest/v1/payments?customer_id=eq.${sourceId}`, { method: "PATCH", headers, body: JSON.stringify({ customer_id: targetId }) });
-    await fetch(`${SUPABASE_URL}/rest/v1/line_messages?customer_id=eq.${sourceId}`, { method: "PATCH", headers, body: JSON.stringify({ customer_id: targetId }) });
-    await fetch(`${SUPABASE_URL}/rest/v1/admin_notifications?customer_id=eq.${sourceId}`, { method: "PATCH", headers, body: JSON.stringify({ customer_id: targetId }) });
-    await fetch(`${SUPABASE_URL}/rest/v1/push_subscriptions?customer_id=eq.${sourceId}`, { method: "PATCH", headers, body: JSON.stringify({ customer_id: targetId }) });
-    const srcRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${sourceId}&select=points,line_user_id`, { headers });
-    const srcData = await srcRes.json();
-    const tgtRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${targetId}&select=points,line_user_id`, { headers });
-    const tgtData = await tgtRes.json();
-    const newPoints = (tgtData[0]?.points || 0) + (srcData[0]?.points || 0);
-    const updateData = { points: newPoints };
-    if (!tgtData[0]?.line_user_id && srcData[0]?.line_user_id) updateData.line_user_id = srcData[0].line_user_id;
-    await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${targetId}`, { method: "PATCH", headers, body: JSON.stringify(updateData) });
-    await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${sourceId}`, { method: "DELETE", headers });
+    // 予約・会計・金券・問診票などの付け替えと統合元の削除は、DB側の1つの処理でまとめて行う（全部成功か、全部取り消し）
+    const failed = await runCustomerRpc("admin_merge_customers", { p_target: targetId, p_source: sourceId });
+    if (failed) { alert("統合できませんでした。どちらのお客様の情報も変わっていません。\n" + failed); return; }
     setMergeTarget(null);
     setMergeSource(null);
     setShowDuplicates(false);
@@ -1142,17 +1159,12 @@ const handleAdminQrInput = async (value) => {
   const deleteCustomer = async (customerId, permanent = false) => {
     if (permanent) {
       if (!window.confirm("完全に削除します。予約履歴等も全て削除されます。本当によいですか？")) return;
-      await fetch(`${SUPABASE_URL}/rest/v1/bookings?customer_id=eq.${customerId}`, { method: "DELETE", headers });
-      await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?customer_id=eq.${customerId}`, { method: "DELETE", headers });
-      await fetch(`${SUPABASE_URL}/rest/v1/notifications?customer_id=eq.${customerId}`, { method: "DELETE", headers });
-      await fetch(`${SUPABASE_URL}/rest/v1/payments?customer_id=eq.${customerId}`, { method: "DELETE", headers });
-      await fetch(`${SUPABASE_URL}/rest/v1/line_messages?customer_id=eq.${customerId}`, { method: "DELETE", headers });
-      await fetch(`${SUPABASE_URL}/rest/v1/push_subscriptions?customer_id=eq.${customerId}`, { method: "DELETE", headers });
-      await fetch(`${SUPABASE_URL}/rest/v1/admin_notifications?customer_id=eq.${customerId}`, { method: "DELETE", headers });
-      await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${customerId}`, { method: "DELETE", headers });
+      // 予約・会計・金券・問診票なども含めて、DB側の1つの処理でまとめて削除する（全部成功か、全部取り消し）
+      const failed = await runCustomerRpc("admin_delete_customer", { p_customer: customerId });
+      if (failed) { alert("削除できませんでした。お客様の情報は何も消えていません。\n" + failed); return; }
     } else {
       if (!window.confirm("この顧客を非表示にします。よいですか？")) return;
-      await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${customerId}`, {
+      await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${customerId}`, {
         method: "PATCH", headers,
         body: JSON.stringify({ is_deleted: true }),
       });
@@ -1162,7 +1174,7 @@ const handleAdminQrInput = async (value) => {
   };
 
   const fetchCustomerDetail = async (customerId) => {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${customerId}&select=*`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${customerId}&select=*`, { headers });
     const data = await res.json();
     if (data && data[0]) {
       setSelectedCustomer(data[0]);
@@ -1174,8 +1186,8 @@ const handleAdminQrInput = async (value) => {
     // 売上は売上計上日（sales_date）で集計する（会計一覧と同じ基準）
     // 会計・予約のどちらか1つでも読み込めなければ、日報全体を出さない（「売上だけ0」のような表示にしない）
     const [payments, bookings] = await Promise.all([
-      fetchJsonArray(`${SUPABASE_URL}/rest/v1/payments?store_id=eq.${currentStore.id}&${salesDateRangeFilter(dateStr, dateStr)}&select=*,payment_methods(method,amount)`, headers, "日報：会計の取得"),
-      fetchJsonArray(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=eq.${dateStr}&select=*,customers(name)`, headers, "日報：予約の取得"),
+      fetchJsonArray(`${DB_URL}/rest/v1/payments?store_id=eq.${currentStore.id}&${salesDateRangeFilter(dateStr, dateStr)}&select=*,payment_methods(method,amount)`, headers, "日報：会計の取得"),
+      fetchJsonArray(`${DB_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=eq.${dateStr}&select=*,customers(name)`, headers, "日報：予約の取得"),
     ]);
     if (payments === null || bookings === null) {
       setDailyReportError(true);
@@ -1278,12 +1290,12 @@ const handleAdminQrInput = async (value) => {
       // ただし「担当者別の施術一覧」（treatmentsRaw）だけは売上の数字に関わらないので、
       // 読み込めなくても月報は出し、一覧の欄に読み込めなかったことを表示する
       const [bookingsRaw, paymentsRaw, pyPayRaw, pyBookRaw, shiftsRaw, treatmentsRaw] = await Promise.all([
-        fetchAllRows(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=gte.${h6Start}&booking_date=lte.${h6End}&select=id,customer_id,staff_id,staff_name,booking_date,status&order=booking_date.asc,id.asc`, headers, "monthly:bookings"),
-        fetchAllRows(`${SUPABASE_URL}/rest/v1/payments?store_id=eq.${currentStore.id}&${salesDateRangeFilter(h6Start, h6End)}&select=id,booking_id,total,created_at,sales_date&order=id.asc`, headers, "monthly:payments"),
-        fetchAllRows(`${SUPABASE_URL}/rest/v1/payments?store_id=eq.${currentStore.id}&${salesDateRangeFilter(pyStart, pyEnd)}&select=id,total&order=id.asc`, headers, "monthly:pyPayments"),
-        fetchAllRows(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=gte.${pyStart}&booking_date=lte.${pyEnd}&select=id,status,staff_name&order=id.asc`, headers, "monthly:pyBookings"),
-        fetchAllRows(`${SUPABASE_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&work_date=gte.${curStart}&work_date=lte.${curEnd}&select=id,staff_id,work_date&order=id.asc`, headers, "monthly:shifts"),
-        fetchAllRows(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&status=eq.completed&booking_date=gte.${curStart}&booking_date=lte.${curEnd}&select=id,booking_date,booking_time,staff_name,store_id,customer_id&order=booking_date.asc,booking_time.asc,id.asc`, headers, "monthly:treatments"),
+        fetchAllRows(`${DB_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=gte.${h6Start}&booking_date=lte.${h6End}&select=id,customer_id,staff_id,staff_name,booking_date,status&order=booking_date.asc,id.asc`, headers, "monthly:bookings"),
+        fetchAllRows(`${DB_URL}/rest/v1/payments?store_id=eq.${currentStore.id}&${salesDateRangeFilter(h6Start, h6End)}&select=id,booking_id,total,created_at,sales_date&order=id.asc`, headers, "monthly:payments"),
+        fetchAllRows(`${DB_URL}/rest/v1/payments?store_id=eq.${currentStore.id}&${salesDateRangeFilter(pyStart, pyEnd)}&select=id,total&order=id.asc`, headers, "monthly:pyPayments"),
+        fetchAllRows(`${DB_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=gte.${pyStart}&booking_date=lte.${pyEnd}&select=id,status,staff_name&order=id.asc`, headers, "monthly:pyBookings"),
+        fetchAllRows(`${DB_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&work_date=gte.${curStart}&work_date=lte.${curEnd}&select=id,staff_id,work_date&order=id.asc`, headers, "monthly:shifts"),
+        fetchAllRows(`${DB_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&status=eq.completed&booking_date=gte.${curStart}&booking_date=lte.${curEnd}&select=id,booking_date,booking_time,staff_name,store_id,customer_id&order=booking_date.asc,booking_time.asc,id.asc`, headers, "monthly:treatments"),
       ]);
       if ([bookingsRaw, paymentsRaw, pyPayRaw, pyBookRaw, shiftsRaw].some(r => r === null)) {
         throw new Error("予約・会計・シフトのいずれかを読み込めませんでした。ページを再読み込みしてください");
@@ -1306,7 +1318,7 @@ const handleAdminQrInput = async (value) => {
       const payIds = curPayments.map(p => p.id);
       for (let i = 0; i < payIds.length; i += 100) {
         const chunk = payIds.slice(i, i+100);
-        const raw = await fetch(`${SUPABASE_URL}/rest/v1/payment_items?payment_id=in.(${chunk.join(',')})&select=payment_id,item_type,item_name,price,quantity`, { headers }).then(r => r.json());
+        const raw = await dbFetch(`${DB_URL}/rest/v1/payment_items?payment_id=in.(${chunk.join(',')})&select=payment_id,item_type,item_name,price,quantity`, { headers }).then(r => r.json());
         if (!Array.isArray(raw)) throw new Error("会計の明細を読み込めませんでした。ページを再読み込みしてください");
         allItems = allItems.concat(raw);
       }
@@ -1316,7 +1328,7 @@ const handleAdminQrInput = async (value) => {
       const custMap = {};
       for (let i = 0; i < custIds.length; i += 100) {
         const chunk = custIds.slice(i, i+100);
-        const raw = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=in.(${chunk.join(',')})&select=id,first_visit`, { headers }).then(r => r.json());
+        const raw = await dbFetch(`${DB_URL}/rest/v1/customers?id=in.(${chunk.join(',')})&select=id,first_visit`, { headers }).then(r => r.json());
         if (!Array.isArray(raw)) throw new Error("顧客の初回来店日を読み込めませんでした。ページを再読み込みしてください");
         raw.forEach(c => { custMap[c.id] = c; });
       }
@@ -1442,7 +1454,7 @@ const handleAdminQrInput = async (value) => {
           const tCustMap = {};
           for (let i = 0; i < tCustIds.length; i += 100) {
             const chunk = tCustIds.slice(i, i + 100);
-            const res = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=in.(${chunk.join(',')})&select=id,customer_number,name`, { headers });
+            const res = await dbFetch(`${DB_URL}/rest/v1/customers?id=in.(${chunk.join(',')})&select=id,customer_number,name`, { headers });
             if (!res.ok) throw new Error(`顧客の取得に失敗（${res.status}）`);
             const raw = await res.json();
             if (!Array.isArray(raw)) throw new Error("顧客の応答が配列でない");
@@ -1530,7 +1542,7 @@ const handleAdminQrInput = async (value) => {
   const saveMonthlyTarget = async () => {
     const val = parseInt(monthlyTargetInput) || 0;
     try {
-      await fetch(`${SUPABASE_URL}/rest/v1/store_settings?store_id=eq.${currentStore.id}`, {
+      await dbFetch(`${DB_URL}/rest/v1/store_settings?store_id=eq.${currentStore.id}`, {
         method: "PATCH", headers, body: JSON.stringify({ monthly_target: val })
       });
       await fetchStoreSettings();
@@ -1543,7 +1555,7 @@ const handleAdminQrInput = async (value) => {
   // 顧客は1,000人を超えるので全件を分割取得する（以前は limit=1000 で古い顧客が一覧にも絞り込みにも出なかった）。
   // 失敗時は一覧を差し替えずに帯を出す（空や一部だけの一覧で「顧客がいない」と誤認させない）。
   const fetchCustomersList = async (isDeleted) => {
-    return await fetchAllRows(`${SUPABASE_URL}/rest/v1/customers?is_deleted=eq.${isDeleted}&order=created_at.desc,id.desc`, headers, "customers");
+    return await fetchAllRows(`${DB_URL}/rest/v1/customers?is_deleted=eq.${isDeleted}&order=created_at.desc,id.desc`, headers, "customers");
   };
   const fetchCustomers = async () => {
     setLoading(true);
@@ -1559,18 +1571,18 @@ const handleAdminQrInput = async (value) => {
 
  const fetchCustomerHistory = async (customerId) => {
     // 失敗したら前の状態を保ち、帯を出す（0件に見えると初回の方と誤認するため）
-    const data = await fetchJsonArray(`${SUPABASE_URL}/rest/v1/bookings?customer_id=eq.${customerId}&order=booking_date.desc&select=*`, headers, "来院履歴の取得");
+    const data = await fetchJsonArray(`${DB_URL}/rest/v1/bookings?customer_id=eq.${customerId}&order=booking_date.desc&select=*`, headers, "来院履歴の取得");
     if (data === null) { setCustomerHistoryError(true); return; }
     setCustomerHistory(data);
     setCustomerHistoryError(false);
   };
 
   const fetchVisitDetail = async (bookingId) => {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/payments?booking_id=eq.${bookingId}&select=*`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/payments?booking_id=eq.${bookingId}&select=*`, { headers });
     const data = await res.json();
     if (data && data.length > 0) {
       setVisitPayment(data[0]);
-      const itemRes = await fetch(`${SUPABASE_URL}/rest/v1/payment_items?payment_id=eq.${data[0].id}&select=*`, { headers });
+      const itemRes = await dbFetch(`${DB_URL}/rest/v1/payment_items?payment_id=eq.${data[0].id}&select=*`, { headers });
       const itemData = await itemRes.json();
       setVisitPaymentItems(Array.isArray(itemData) ? itemData : []);
     } else {
@@ -1582,7 +1594,7 @@ const handleAdminQrInput = async (value) => {
     if (!date) return;
     const d = formatDate(date);
     // 失敗したら前の状態を保ち、カレンダーに帯を出す（ブロックが消えて見えると、予約不可の枠に予約を入れてしまう）
-    const data = await fetchJsonArray(`${SUPABASE_URL}/rest/v1/blocks?store_id=eq.${currentStore.id}&block_date=eq.${d}`, headers, "ブロックの取得");
+    const data = await fetchJsonArray(`${DB_URL}/rest/v1/blocks?store_id=eq.${currentStore.id}&block_date=eq.${d}`, headers, "ブロックの取得");
     if (data === null) { setBlockLoadError(true); return; }
     setBlocks(data);
     setBlockLoadError(false);
@@ -1591,7 +1603,7 @@ const handleAdminQrInput = async (value) => {
   const toggleBlock = async (staffId, time) => {
     const existing = blocks.find(b => (b.staff_id === staffId || b.staff_id === "all") && (b.block_time === time || b.block_time === time + ":00"));
     if (existing) {
-      await fetch(`${SUPABASE_URL}/rest/v1/blocks?id=eq.${existing.id}`, { method: "DELETE", headers });
+      await dbFetch(`${DB_URL}/rest/v1/blocks?id=eq.${existing.id}`, { method: "DELETE", headers });
       fetchBlocks(selectedDate);
     }
   };
@@ -1602,7 +1614,7 @@ const handleAdminQrInput = async (value) => {
     if (!staffId || staffId === "any" || !date || !time) return true;
     let rows;
     try {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/shifts?store_id=eq.${storeId}&work_date=eq.${date}&staff_id=in.(${staffId},closed)`, { headers });
+      const res = await dbFetch(`${DB_URL}/rest/v1/shifts?store_id=eq.${storeId}&work_date=eq.${date}&staff_id=in.(${staffId},closed)`, { headers });
       if (!res.ok) throw new Error(`shifts ${res.status}`);
       rows = await res.json();
     } catch (e) {
@@ -1636,7 +1648,7 @@ const handleAdminQrInput = async (value) => {
       const staff = staffMembers.find(s => s.id === f.staff_id);
       const num = `YR-${Date.now().toString().slice(-8)}`;
       // 新規予約を作成
-      await fetch(`${SUPABASE_URL}/rest/v1/bookings`, {
+      await dbFetch(`${DB_URL}/rest/v1/bookings`, {
         method: "POST", headers,
         body: JSON.stringify({
           store_id: currentStore.id,
@@ -1655,7 +1667,7 @@ const handleAdminQrInput = async (value) => {
         }),
       });
       // 元の予約をキャンセル
-      await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${changeBookingModal.id}`, {
+      await dbFetch(`${DB_URL}/rest/v1/bookings?id=eq.${changeBookingModal.id}`, {
         method: "PATCH", headers,
         body: JSON.stringify({ status: "cancelled", cancelled_at: new Date().toISOString() }),
       });
@@ -1670,7 +1682,7 @@ const handleAdminQrInput = async (value) => {
       }
       // 予約変更通知（モーダルをクリアする前に参照を保存）
       const bookingForNotif = changeBookingModal;
-      await fetch(`${SUPABASE_URL}/rest/v1/admin_notifications`, {
+      await dbFetch(`${DB_URL}/rest/v1/admin_notifications`, {
         method: "POST", headers,
         body: JSON.stringify({
           store_id: currentStore.id,
@@ -1709,7 +1721,7 @@ const handleAdminQrInput = async (value) => {
         const end = start + parseInt(newDuration, 10);
         let others = null;
         try {
-          const res = await fetch(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${booking.store_id}&staff_id=eq.${booking.staff_id}&booking_date=eq.${booking.booking_date}&status=neq.cancelled&id=neq.${booking.id}&select=id,booking_time,course_duration,course_name,customers(name)`, { headers, cache: "no-store" });
+          const res = await dbFetch(`${DB_URL}/rest/v1/bookings?store_id=eq.${booking.store_id}&staff_id=eq.${booking.staff_id}&booking_date=eq.${booking.booking_date}&status=neq.cancelled&id=neq.${booking.id}&select=id,booking_time,course_duration,course_name,customers(name)`, { headers, cache: "no-store" });
           const data = await res.json().catch(() => null);
           if (res.ok && Array.isArray(data)) others = data;
         } catch (e) {
@@ -1728,7 +1740,7 @@ const handleAdminQrInput = async (value) => {
           }
         }
       }
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${booking.id}`, {
+      const res = await dbFetch(`${DB_URL}/rest/v1/bookings?id=eq.${booking.id}`, {
         method: "PATCH", headers: { ...headers, Prefer: "return=representation" },
         body: JSON.stringify({ course_duration: newDuration }),
       });
@@ -1757,7 +1769,7 @@ const handleAdminQrInput = async (value) => {
     for (let i = 0; i < blockDuration; i++) {
       const t = TIME_SLOTS_ALL[startIdx + i];
       if (!t) break;
-      await fetch(`${SUPABASE_URL}/rest/v1/blocks`, {
+      await dbFetch(`${DB_URL}/rest/v1/blocks`, {
         method: "POST", headers,
         body: JSON.stringify({ store_id: currentStore.id, staff_id: staffId, block_date: d, block_time: t + ":00", block_type: "manual", reason: blockReason }),
       });
@@ -1772,7 +1784,7 @@ const handleAdminQrInput = async (value) => {
     if (!date) return;
     const d = formatDate(date);
     // 失敗したら前の状態を保ち、カレンダーに帯を出す（シフトが空に見えると、空き枠の判断を誤る）
-    const data = await fetchJsonArray(`${SUPABASE_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&work_date=eq.${d}`, headers, "シフトの取得");
+    const data = await fetchJsonArray(`${DB_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&work_date=eq.${d}`, headers, "シフトの取得");
     if (data === null) { setShiftLoadError(true); return; }
     setShifts(data);
     setShiftLoadError(false);
@@ -1786,7 +1798,7 @@ const handleAdminQrInput = async (value) => {
   const fetchExtensions = async (date) => {
     if (!date) return;
     const d = formatDate(date);
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/time_extensions?store_id=eq.${currentStore.id}&extension_date=eq.${d}&order=created_at.desc&limit=1`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/time_extensions?store_id=eq.${currentStore.id}&extension_date=eq.${d}&order=created_at.desc&limit=1`, { headers });
     const data = await res.json();
     setExtensions(Array.isArray(data) ? data : []);
   };
@@ -1797,19 +1809,19 @@ const handleAdminQrInput = async (value) => {
     const from = `${year}-${month}-01`;
     const lastDay = new Date(year, shiftMonth.getMonth()+1, 0).getDate();
     const to = `${year}-${month}-${lastDay}`;
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&work_date=gte.${from}&work_date=lte.${to}`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&work_date=gte.${from}&work_date=lte.${to}`, { headers });
     const data = await res.json();
     setMonthShifts(Array.isArray(data) ? data : []);
   };
 
   const fetchShiftPlans = async () => {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/shift_plans?store_id=eq.${currentStore.id}&order=created_at.asc`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/shift_plans?store_id=eq.${currentStore.id}&order=created_at.asc`, { headers });
     const data = await res.json();
     setShiftPlans(Array.isArray(data) ? data : []);
   };
 
   const fetchProducts = async () => {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/products?store_id=eq.${currentStore.id}&order=sort_order.asc`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/products?store_id=eq.${currentStore.id}&order=sort_order.asc`, { headers });
     const data = await res.json();
     setProducts(Array.isArray(data) ? data : []);
   };
@@ -1821,7 +1833,7 @@ const handleAdminQrInput = async (value) => {
     const storeId = currentStore?.id;
     if (!storeId) return;
     try {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/staff_members?store_id=eq.${storeId}&order=sort_order.asc`, { headers, cache: "no-store" });
+      const res = await dbFetch(`${DB_URL}/rest/v1/staff_members?store_id=eq.${storeId}&order=sort_order.asc`, { headers, cache: "no-store" });
       const data = await res.json().catch(() => null);
       if (!res.ok || !Array.isArray(data)) throw new Error(`staff_members ${res.status} ${JSON.stringify(data)?.slice(0, 200)}`);
       setStaffMembers(data);
@@ -1833,13 +1845,13 @@ const handleAdminQrInput = async (value) => {
   };
 
   const fetchCourseMenus = async () => {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/course_menus?order=sort_order.asc`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/course_menus?order=sort_order.asc`, { headers });
     const data = await res.json();
     setCourseMenus(Array.isArray(data) ? data : []);
   };
 
   const fetchSubMenus = async () => {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/sub_menus?store_id=eq.${currentStore.id}&order=sort_order.asc`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/sub_menus?store_id=eq.${currentStore.id}&order=sort_order.asc`, { headers });
     if (!res.ok) {
       console.warn("[fetchSubMenus] エラー:", res.status, await res.text());
       setSubMenus([]);
@@ -1850,7 +1862,7 @@ const handleAdminQrInput = async (value) => {
   };
 
   const fetchStoreSettings = async () => {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/store_settings?store_id=eq.${currentStore.id}`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/store_settings?store_id=eq.${currentStore.id}`, { headers });
     const data = await res.json();
     if (data[0]) {
       setStoreSettings(data[0]);
@@ -1861,7 +1873,7 @@ const handleAdminQrInput = async (value) => {
   };
 
   const fetchGiftTicketTemplates = async () => {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/gift_ticket_templates?store_id=eq.${currentStore.id}&order=sort_order.asc`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/gift_ticket_templates?store_id=eq.${currentStore.id}&order=sort_order.asc`, { headers });
     const data = await res.json();
     setGiftTicketTemplates(Array.isArray(data) ? data : []);
   };
@@ -1869,7 +1881,7 @@ const handleAdminQrInput = async (value) => {
   const fetchShareGroupMembers = async (customer) => {
     if (!customer?.share_group_id) { setShareGroupMembers([]); setShareGroupLoadError(false); return; }
     // 失敗したら前の状態を保ち、帯を出す（メンバーが0人に見えると、ご家族の金券が無いように見える）
-    const data = await fetchJsonArray(`${SUPABASE_URL}/rest/v1/customers?share_group_id=eq.${customer.share_group_id}&select=id,name,customer_number`, headers, "共有グループの取得");
+    const data = await fetchJsonArray(`${DB_URL}/rest/v1/customers?share_group_id=eq.${customer.share_group_id}&select=id,name,customer_number`, headers, "共有グループの取得");
     if (data === null) { setShareGroupLoadError(true); return; }
     setShareGroupMembers(data);
     setShareGroupLoadError(false);
@@ -1879,9 +1891,9 @@ const handleAdminQrInput = async (value) => {
     if (!query) { setShareSearchResults([]); return; }
     const isNum = query.split("").every(c => c >= "0" && c <= "9");
     const url = isNum
-      ? `${SUPABASE_URL}/rest/v1/customers?customer_number=eq.${query}&select=id,name,customer_number,share_group_id`
-      : `${SUPABASE_URL}/rest/v1/customers?name=ilike.*${query}*&select=id,name,customer_number,share_group_id&limit=10`;
-    const res = await fetch(url, { headers });
+      ? `${DB_URL}/rest/v1/customers?customer_number=eq.${query}&select=id,name,customer_number,share_group_id`
+      : `${DB_URL}/rest/v1/customers?name=ilike.*${query}*&select=id,name,customer_number,share_group_id&limit=10`;
+    const res = await dbFetch(url, { headers });
     const data = await res.json();
     setShareSearchResults(Array.isArray(data) ? data : []);
   };
@@ -1892,8 +1904,8 @@ const handleAdminQrInput = async (value) => {
     let groupId = selectedCustomer.share_group_id || targetCustomer.share_group_id;
     if (!groupId) groupId = crypto.randomUUID();
     // 両者にグループIDを設定
-    await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${selectedCustomer.id}`, { method: "PATCH", headers, body: JSON.stringify({ share_group_id: groupId }) });
-    await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${targetCustomer.id}`, { method: "PATCH", headers, body: JSON.stringify({ share_group_id: groupId }) });
+    await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${selectedCustomer.id}`, { method: "PATCH", headers, body: JSON.stringify({ share_group_id: groupId }) });
+    await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${targetCustomer.id}`, { method: "PATCH", headers, body: JSON.stringify({ share_group_id: groupId }) });
     setSelectedCustomer({ ...selectedCustomer, share_group_id: groupId });
     setShareSearchQuery("");
     setShareSearchResults([]);
@@ -1902,7 +1914,7 @@ const handleAdminQrInput = async (value) => {
 
   const removeFromShareGroup = async (memberId) => {
     if (!window.confirm("共有グループから外しますか？")) return;
-    await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${memberId}`, { method: "PATCH", headers, body: JSON.stringify({ share_group_id: null }) });
+    await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${memberId}`, { method: "PATCH", headers, body: JSON.stringify({ share_group_id: null }) });
     await fetchShareGroupMembers(selectedCustomer);
     if (memberId === selectedCustomer.id) setSelectedCustomer({ ...selectedCustomer, share_group_id: null });
   };
@@ -1914,17 +1926,17 @@ const handleAdminQrInput = async (value) => {
     if (!customerId) return null;
     try {
       // 共有グループの金券も「その顧客の保有分」として扱う（fetchCustomerTickets と同じ範囲）
-      const custRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${customerId}&select=share_group_id`, { headers });
+      const custRes = await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${customerId}&select=share_group_id`, { headers });
       const custData = await custRes.json();
       const shareGroupId = custData?.[0]?.share_group_id;
       let idList = [customerId];
       if (shareGroupId) {
-        const groupRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?share_group_id=eq.${shareGroupId}&select=id`, { headers });
+        const groupRes = await dbFetch(`${DB_URL}/rest/v1/customers?share_group_id=eq.${shareGroupId}&select=id`, { headers });
         const groupData = await groupRes.json();
         if (Array.isArray(groupData) && groupData.length > 0) idList = groupData.map(c => c.id);
       }
       const idFilter = idList.length > 1 ? `customer_id=in.(${idList.join(",")})` : `customer_id=eq.${customerId}`;
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?${idFilter}&select=id,ticket_type,status,issued_at,used_at&order=issued_at.asc`, { headers });
+      const res = await dbFetch(`${DB_URL}/rest/v1/gift_tickets?${idFilter}&select=id,ticket_type,status,issued_at,used_at&order=issued_at.asc`, { headers });
       const data = await res.json();
       const tickets = Array.isArray(data) ? data : [];
       const counts = { purchase: { active: 0, used: 0 }, present: { active: 0, used: 0 } };
@@ -1954,7 +1966,7 @@ const handleAdminQrInput = async (value) => {
     const groupId = rows[0]?.purchase_group_id;
     if (!groupId || rows.some(r => r.purchase_group_id !== groupId)) throw new Error("issueGiftTicketsAllOrNothing: rows must share one purchase_group_id");
     try {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets`, { method: "POST", headers, body: JSON.stringify(rows) });
+      const res = await dbFetch(`${DB_URL}/rest/v1/gift_tickets`, { method: "POST", headers, body: JSON.stringify(rows) });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data) && data.length === rows.length) return { ok: true, tickets: data };
@@ -1967,8 +1979,8 @@ const handleAdminQrInput = async (value) => {
     }
     let cleanupFailed = true;
     try {
-      await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?purchase_group_id=eq.${groupId}`, { method: "DELETE", headers });
-      const checkRes = await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?purchase_group_id=eq.${groupId}&select=id`, { headers });
+      await dbFetch(`${DB_URL}/rest/v1/gift_tickets?purchase_group_id=eq.${groupId}`, { method: "DELETE", headers });
+      const checkRes = await dbFetch(`${DB_URL}/rest/v1/gift_tickets?purchase_group_id=eq.${groupId}&select=id`, { headers });
       const left = checkRes.ok ? await checkRes.json() : null;
       cleanupFailed = !Array.isArray(left) || left.length > 0;
     } catch (e) {
@@ -1981,7 +1993,7 @@ const handleAdminQrInput = async (value) => {
 
   const logGiftTicketAction = async (action, customerId, beforeState, afterState) => {
     try {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/gift_ticket_logs`, {
+      const res = await dbFetch(`${DB_URL}/rest/v1/gift_ticket_logs`, {
         method: "POST", headers,
         body: JSON.stringify({
           customer_id: customerId || null,
@@ -2012,16 +2024,16 @@ const handleAdminQrInput = async (value) => {
     };
     try {
       // 共有グループを確認
-      const custData = await getJsonArray(`${SUPABASE_URL}/rest/v1/customers?id=eq.${customerId}&select=share_group_id`);
+      const custData = await getJsonArray(`${DB_URL}/rest/v1/customers?id=eq.${customerId}&select=share_group_id`);
       const shareGroupId = custData[0]?.share_group_id;
       let idList = [customerId];
       if (shareGroupId) {
         // 同じグループの全メンバーを取得
-        const groupData = await getJsonArray(`${SUPABASE_URL}/rest/v1/customers?share_group_id=eq.${shareGroupId}&select=id`);
+        const groupData = await getJsonArray(`${DB_URL}/rest/v1/customers?share_group_id=eq.${shareGroupId}&select=id`);
         if (groupData.length > 0) idList = groupData.map(c => c.id);
       }
       const idFilter = idList.length > 1 ? `customer_id=in.(${idList.join(",")})` : `customer_id=eq.${customerId}`;
-      const data = await getJsonArray(`${SUPABASE_URL}/rest/v1/gift_tickets?${idFilter}&status=eq.active&expires_at=gte.${today}&select=*,customers(name)&order=expires_at.asc`);
+      const data = await getJsonArray(`${DB_URL}/rest/v1/gift_tickets?${idFilter}&status=eq.active&expires_at=gte.${today}&select=*,customers(name)&order=expires_at.asc`);
       setCustomerTickets(data);
       setCustomerTicketsLoadError(false);
     } catch (e) {
@@ -2034,9 +2046,9 @@ const handleAdminQrInput = async (value) => {
     if (!currentStore?.id) return;
     const today = formatDate(new Date());
     // 有効な金券は増え続けるので全件を分割取得する。失敗時は前の集計を残して帯を出す
-    const data = await fetchAllRows(`${SUPABASE_URL}/rest/v1/gift_tickets?status=eq.active&expires_at=gte.${today}&select=id,customer_id,ticket_type&order=id.asc`, headers, "allCustomerTickets");
+    const data = await fetchAllRows(`${DB_URL}/rest/v1/gift_tickets?status=eq.active&expires_at=gte.${today}&select=id,customer_id,ticket_type&order=id.asc`, headers, "allCustomerTickets");
     // 共有グループに属する顧客の一覧。グループ全員の金券を合算するために使う（人数の制限なし）
-    const groupRows = await fetchAllRows(`${SUPABASE_URL}/rest/v1/customers?share_group_id=not.is.null&select=id,share_group_id&order=id.asc`, headers, "allCustomerTickets:shareGroups");
+    const groupRows = await fetchAllRows(`${DB_URL}/rest/v1/customers?share_group_id=not.is.null&select=id,share_group_id&order=id.asc`, headers, "allCustomerTickets:shareGroups");
     if (data === null || groupRows === null) { setCustomerTicketsError(true); return; }
     setCustomerTicketsError(false);
     // まず顧客本人の名義の枚数を数える（own）
@@ -2076,14 +2088,14 @@ const handleAdminQrInput = async (value) => {
     // 共有グループに属する顧客のときだけ、保存前にグループ全体の枚数を示して確認する。
     // この保存は「本人名義の同タイプの有効金券を消して、入力枚数を本人に作り直す」だけで、共有相手の金券には触らない。
     // 一覧の数字は古いことがあるので、ここで最新の状態を取り直して計算する（fetchCustomerTickets と同じ条件）。
-    const custData = await fetchJsonArray(`${SUPABASE_URL}/rest/v1/customers?id=eq.${customer.id}&select=share_group_id`, headers, "金券の枚数編集：共有グループの確認");
+    const custData = await fetchJsonArray(`${DB_URL}/rest/v1/customers?id=eq.${customer.id}&select=share_group_id`, headers, "金券の枚数編集：共有グループの確認");
     if (custData === null) { alert("共有グループの確認に失敗しました。保存していません。もう一度お試しください。"); return; }
     const shareGroupId = custData[0]?.share_group_id;
     if (shareGroupId) {
-      const groupData = await fetchJsonArray(`${SUPABASE_URL}/rest/v1/customers?share_group_id=eq.${shareGroupId}&select=id`, headers, "金券の枚数編集：共有グループの取得");
+      const groupData = await fetchJsonArray(`${DB_URL}/rest/v1/customers?share_group_id=eq.${shareGroupId}&select=id`, headers, "金券の枚数編集：共有グループの取得");
       const idList = groupData && groupData.length > 0 ? groupData.map(c => c.id) : null;
       const groupTickets = idList
-        ? await fetchJsonArray(`${SUPABASE_URL}/rest/v1/gift_tickets?customer_id=in.(${idList.join(",")})&ticket_type=eq.${type}&status=eq.active&expires_at=gte.${today}&select=id,customer_id,store_id`, headers, "金券の枚数編集：グループの金券の取得")
+        ? await fetchJsonArray(`${DB_URL}/rest/v1/gift_tickets?customer_id=in.(${idList.join(",")})&ticket_type=eq.${type}&status=eq.active&expires_at=gte.${today}&select=id,customer_id,store_id`, headers, "金券の枚数編集：グループの金券の取得")
         : null;
       if (groupTickets === null) { alert("共有グループの金券の確認に失敗しました。保存していません。もう一度お試しください。"); return; }
       const typeLabel = type === "purchase" ? "A. 購入金券" : "B. プレゼント金券";
@@ -2099,7 +2111,7 @@ const handleAdminQrInput = async (value) => {
       if (!window.confirm(msg)) return;
     }
     // 既存の同タイプの有効チケットを削除
-    await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?customer_id=eq.${customer.id}&store_id=eq.${currentStore.id}&ticket_type=eq.${type}&status=eq.active`, {
+    await dbFetch(`${DB_URL}/rest/v1/gift_tickets?customer_id=eq.${customer.id}&store_id=eq.${currentStore.id}&ticket_type=eq.${type}&status=eq.active`, {
       method: "DELETE", headers,
     });
     // 新しいチケットをINSERT
@@ -2110,7 +2122,7 @@ const handleAdminQrInput = async (value) => {
       return formatDate(d);
     })();
     for (let i = 0; i < count; i++) {
-      await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets`, {
+      await dbFetch(`${DB_URL}/rest/v1/gift_tickets`, {
         method: "POST", headers,
         body: JSON.stringify({
           customer_id: customer.id,
@@ -2166,17 +2178,17 @@ const handleAdminQrInput = async (value) => {
     setPaperTransferModal(m => m && { ...m, saving: true });
     try {
       // 追加後の有効枚数は、一覧の数字ではなく保存の直前の最新の状態から計算する（fetchCustomerTickets と同じ範囲：共有グループ分を含む・期限内）
-      const custData = await fetchJsonArray(`${SUPABASE_URL}/rest/v1/customers?id=eq.${customer.id}&select=share_group_id`, headers, "紙金券の振替：共有グループの確認");
+      const custData = await fetchJsonArray(`${DB_URL}/rest/v1/customers?id=eq.${customer.id}&select=share_group_id`, headers, "紙金券の振替：共有グループの確認");
       if (custData === null) { alert("お客様の金券の確認に失敗しました。保存していません。もう一度お試しください。"); return; }
       const shareGroupId = custData[0]?.share_group_id;
       let idList = [customer.id];
       if (shareGroupId) {
-        const groupData = await fetchJsonArray(`${SUPABASE_URL}/rest/v1/customers?share_group_id=eq.${shareGroupId}&select=id`, headers, "紙金券の振替：共有グループの取得");
+        const groupData = await fetchJsonArray(`${DB_URL}/rest/v1/customers?share_group_id=eq.${shareGroupId}&select=id`, headers, "紙金券の振替：共有グループの取得");
         if (groupData === null) { alert("共有グループの確認に失敗しました。保存していません。もう一度お試しください。"); return; }
         if (groupData.length > 0) idList = groupData.map(c => c.id);
       }
       const idFilter = idList.length > 1 ? `customer_id=in.(${idList.join(",")})` : `customer_id=eq.${customer.id}`;
-      const activeNow = await fetchJsonArray(`${SUPABASE_URL}/rest/v1/gift_tickets?${idFilter}&status=eq.active&expires_at=gte.${today}&select=id`, headers, "紙金券の振替：有効な金券の取得");
+      const activeNow = await fetchJsonArray(`${DB_URL}/rest/v1/gift_tickets?${idFilter}&status=eq.active&expires_at=gte.${today}&select=id`, headers, "紙金券の振替：有効な金券の取得");
       if (activeNow === null) { alert("お客様の金券の確認に失敗しました。保存していません。もう一度お試しください。"); return; }
 
       const typeLabel = type === "purchase" ? "購入金券" : "プレゼント金券";
@@ -2237,7 +2249,7 @@ const handleAdminQrInput = async (value) => {
     if (!initial || newTicketType !== initial.ticketType) groupPatch.ticket_type = newTicketType;
     if (Object.keys(groupPatch).length > 0) {
       for (const t of allTickets) {
-        await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?id=eq.${t.id}`, {
+        await dbFetch(`${DB_URL}/rest/v1/gift_tickets?id=eq.${t.id}`, {
           method: "PATCH", headers,
           body: JSON.stringify(groupPatch),
         });
@@ -2250,7 +2262,7 @@ const handleAdminQrInput = async (value) => {
         const edited = ticketDates[i] ?? "";
         const original = t.used_at ? t.used_at.slice(0,10) : "";
         if (edited !== original) {
-          await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?id=eq.${t.id}`, {
+          await dbFetch(`${DB_URL}/rest/v1/gift_tickets?id=eq.${t.id}`, {
             method: "PATCH", headers,
             body: JSON.stringify({
               used_at: edited || null,
@@ -2265,7 +2277,7 @@ const handleAdminQrInput = async (value) => {
       // 追加分は同じグループの既存の金券と同じ額面にする
       const groupFaceValue = allTickets.find(t => t.face_value > 0)?.face_value || GIFT_TICKET_DEFAULT_FACE_VALUE;
       for (let i = 0; i < diff; i++) {
-        await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets`, {
+        await dbFetch(`${DB_URL}/rest/v1/gift_tickets`, {
           method: "POST", headers,
           body: JSON.stringify({
             customer_id: customerId,
@@ -2284,7 +2296,7 @@ const handleAdminQrInput = async (value) => {
       const activeTickets = allTickets.filter(t => t.status === "active");
       const toCancel = activeTickets.slice(0, Math.abs(diff));
       for (const t of toCancel) {
-        await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?id=eq.${t.id}`, {
+        await dbFetch(`${DB_URL}/rest/v1/gift_tickets?id=eq.${t.id}`, {
           method: "PATCH", headers,
           body: JSON.stringify({ status: "cancelled" }),
         });
@@ -2299,7 +2311,7 @@ const handleAdminQrInput = async (value) => {
     if (!window.confirm(`${customerName || "この顧客"}の金券グループ（${ticketIds.length}件）を削除しますか？`)) return;
     const ids = ticketIds.join(",");
     const beforeState = await captureGiftTicketState(customerId);
-    await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?id=in.(${ids})`, { method: "DELETE", headers });
+    await dbFetch(`${DB_URL}/rest/v1/gift_tickets?id=in.(${ids})`, { method: "DELETE", headers });
     await logGiftTicketAction("delete", customerId, beforeState, await captureGiftTicketState(customerId));
     await fetchGiftHistory();
   };
@@ -2308,7 +2320,7 @@ const handleAdminQrInput = async (value) => {
     const use = Math.min(useAmount, ticket.remaining_value, total);
     if (use <= 0) return;
     const newRemaining = ticket.remaining_value - use;
-    await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?id=eq.${ticket.id}`, {
+    await dbFetch(`${DB_URL}/rest/v1/gift_tickets?id=eq.${ticket.id}`, {
       method: "PATCH", headers,
       body: JSON.stringify({ remaining_value: newRemaining, status: newRemaining <= 0 ? "used" : "active" }),
     });
@@ -2329,11 +2341,11 @@ const handleAdminQrInput = async (value) => {
     if (spec.error) { alert(spec.error); return; }
     const valid_days = parseInt(editingTicketTemplate.valid_days) || 365;
     const res = editingTicketTemplate.id
-      ? await fetch(`${SUPABASE_URL}/rest/v1/gift_ticket_templates?id=eq.${editingTicketTemplate.id}`, {
+      ? await dbFetch(`${DB_URL}/rest/v1/gift_ticket_templates?id=eq.${editingTicketTemplate.id}`, {
           method: "PATCH", headers,
           body: JSON.stringify({ ...values, valid_days, is_active: editingTicketTemplate.is_active }),
         })
-      : await fetch(`${SUPABASE_URL}/rest/v1/gift_ticket_templates`, {
+      : await dbFetch(`${DB_URL}/rest/v1/gift_ticket_templates`, {
           method: "POST", headers,
           body: JSON.stringify({ store_id: currentStore.id, ...values, valid_days, is_active: true, sort_order: giftTicketTemplates.length + 1 }),
         });
@@ -2343,7 +2355,7 @@ const handleAdminQrInput = async (value) => {
   };
 
   const saveStoreSettings = async () => {
-    await fetch(`${SUPABASE_URL}/rest/v1/store_settings?store_id=eq.${currentStore.id}`, {
+    await dbFetch(`${DB_URL}/rest/v1/store_settings?store_id=eq.${currentStore.id}`, {
       method: "PATCH", headers,
       body: JSON.stringify({ same_day_lead_time: leadTime, updated_at: new Date().toISOString() }),
     });
@@ -2364,7 +2376,7 @@ const handleAdminQrInput = async (value) => {
     // 保存済みの値が読めていないときは、変わるかどうか分からないので聞く。キャンセルされたら保存しない。
     const savedTime = storeSettings?.cancel_deadline_time ? String(storeSettings.cancel_deadline_time).slice(0, 5) : (storeSettings ? "" : null);
     if (time !== savedTime && !window.confirm("受付締切を変更します。同意文（7番）とHPの /flow/ も直す必要があります。よろしいですか？")) return;
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/store_settings?store_id=in.(${STORES.map(s => s.id).join(",")})`, {
+    const res = await dbFetch(`${DB_URL}/rest/v1/store_settings?store_id=in.(${STORES.map(s => s.id).join(",")})`, {
       method: "PATCH", headers: { ...headers, Prefer: "return=representation" },
       body: JSON.stringify({
         cancel_deadline_time: time ? time + ":00" : null,
@@ -2387,8 +2399,8 @@ const handleAdminQrInput = async (value) => {
     const isNumber = query.split("").every(c => c >= "0" && c <= "9");
     const kw = encodeURIComponent(sanitizeSearch(query));
     const url = isNumber
-      ? `${SUPABASE_URL}/rest/v1/customers?customer_number=eq.${encodeURIComponent(query)}`
-      : `${SUPABASE_URL}/rest/v1/customers?name=ilike.*${kw}*&limit=50`;
+      ? `${DB_URL}/rest/v1/customers?customer_number=eq.${encodeURIComponent(query)}`
+      : `${DB_URL}/rest/v1/customers?name=ilike.*${kw}*&limit=50`;
     // 失敗したら「該当なし」と出さない（新規顧客として登録されて二重登録になる）。帯を出し、新規登録を止める
     const data = await fetchJsonArray(url, headers, "顧客の検索");
     if (data === null) {
@@ -2475,7 +2487,7 @@ const handleAdminQrInput = async (value) => {
       if (!skipDupCheck) {
         const d = telDigits(tel);
         const pattern = d.split("").join("*"); // 数字の間に区切り文字があっても一致させる
-        const dupRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?or=(tel.ilike.${pattern},tel2.ilike.${pattern})&select=id,customer_number,name,tel,tel2,is_deleted&limit=20`, { headers });
+        const dupRes = await dbFetch(`${DB_URL}/rest/v1/customers?or=(tel.ilike.${pattern},tel2.ilike.${pattern})&select=id,customer_number,name,tel,tel2,is_deleted&limit=20`, { headers });
         const dupRows = await dupRes.json().catch(() => null);
         if (!dupRes.ok || !Array.isArray(dupRows)) {
           console.error("[新規顧客登録] 重複確認に失敗", dupRes.status, dupRows);
@@ -2489,7 +2501,7 @@ const handleAdminQrInput = async (value) => {
         }
       }
 
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/customers`, {
+      const res = await dbFetch(`${DB_URL}/rest/v1/customers`, {
         method: "POST", headers: { ...headers, Prefer: "return=representation" },
         body: JSON.stringify({
           name, kana, tel, email, zipcode, address, birthday,
@@ -2579,7 +2591,7 @@ const handleAdminQrInput = async (value) => {
       const pattern = d.split("").join("*"); // 数字の間に区切り文字があっても一致させる
       let dupRows = null;
       try {
-        const dupRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?or=(tel.ilike.${pattern},tel2.ilike.${pattern})&select=id,customer_number,name,kana,tel,tel2,is_deleted&limit=20`, { headers });
+        const dupRes = await dbFetch(`${DB_URL}/rest/v1/customers?or=(tel.ilike.${pattern},tel2.ilike.${pattern})&select=id,customer_number,name,kana,tel,tel2,is_deleted&limit=20`, { headers });
         const rows = await dupRes.json().catch(() => null);
         if (dupRes.ok && Array.isArray(rows)) dupRows = rows;
         else console.error("[予約登録] 重複確認に失敗", dupRes.status, rows);
@@ -2629,7 +2641,7 @@ const handleAdminQrInput = async (value) => {
     setIsSavingDirectBooking(true);
     let customerId = f.customer_id;
     if (!customerId && f.customer_name) {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/customers`, {
+      const res = await dbFetch(`${DB_URL}/rest/v1/customers`, {
         method: "POST", headers: { ...headers, Prefer: "return=representation" },
         // メールが無い方は 'none'（'line' のままだとLINE未連携でリマインドが届かないまま「送信済み」になる）
         body: JSON.stringify({ name: f.customer_name, kana: f.customer_kana || "", tel: f.tel || "", email: f.email || "", notification_method: f.email ? "email" : "none" }),
@@ -2650,7 +2662,7 @@ const handleAdminQrInput = async (value) => {
     if (directBookingMode === "product") {
       const validProducts = directBookingProducts.filter(p => p.name && p.price);
       const total = validProducts.reduce((sum, p) => sum + Number(p.price) * Number(p.quantity || 1), 0);
-      const bookingRes = await fetch(`${SUPABASE_URL}/rest/v1/bookings`, {
+      const bookingRes = await dbFetch(`${DB_URL}/rest/v1/bookings`, {
         method: "POST", headers: { ...headers, Prefer: "return=representation" },
         body: JSON.stringify({
           store_id: targetStoreId,
@@ -2675,7 +2687,7 @@ const handleAdminQrInput = async (value) => {
         return;
       }
       const bookingId = bookingData[0].id;
-      const payRes = await fetch(`${SUPABASE_URL}/rest/v1/payments`, {
+      const payRes = await dbFetch(`${DB_URL}/rest/v1/payments`, {
         method: "POST", headers: { ...headers, Prefer: "return=representation" },
         body: JSON.stringify({
           store_id: targetStoreId,
@@ -2693,13 +2705,13 @@ const handleAdminQrInput = async (value) => {
       const payData = await payRes.json();
       if (!Array.isArray(payData) || !payData[0]?.id) {
         // paymentsのINSERT失敗 → bookingをロールバック
-        await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${bookingId}`, { method: "DELETE", headers });
+        await dbFetch(`${DB_URL}/rest/v1/bookings?id=eq.${bookingId}`, { method: "DELETE", headers });
         alert("売上の登録に失敗しました。予約も取り消しました。\n" + JSON.stringify(payData));
         setIsSavingDirectBooking(false);
         return;
       }
       const paymentId = payData[0].id;
-      const itemsRes = await fetch(`${SUPABASE_URL}/rest/v1/payment_items`, {
+      const itemsRes = await dbFetch(`${DB_URL}/rest/v1/payment_items`, {
         method: "POST", headers,
         body: JSON.stringify(validProducts.map(p => ({
           payment_id: paymentId,
@@ -2711,34 +2723,34 @@ const handleAdminQrInput = async (value) => {
       });
       if (!itemsRes.ok) {
         // 明細INSERT失敗 → payment・bookingをロールバック
-        await fetch(`${SUPABASE_URL}/rest/v1/payments?id=eq.${paymentId}`, { method: "DELETE", headers });
-        await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${bookingId}`, { method: "DELETE", headers });
+        await dbFetch(`${DB_URL}/rest/v1/payments?id=eq.${paymentId}`, { method: "DELETE", headers });
+        await dbFetch(`${DB_URL}/rest/v1/bookings?id=eq.${bookingId}`, { method: "DELETE", headers });
         alert("商品明細の登録に失敗しました。登録を取り消しました。ステータス：" + itemsRes.status);
         setIsSavingDirectBooking(false);
         return;
       }
       // 日報の金種別売上は payment_methods を参照するため、会計画面と同様に明細を登録
-      const methodsRes = await fetch(`${SUPABASE_URL}/rest/v1/payment_methods`, {
+      const methodsRes = await dbFetch(`${DB_URL}/rest/v1/payment_methods`, {
         method: "POST", headers,
         body: JSON.stringify({ payment_id: paymentId, method: directBookingPayMethod, amount: total }),
       });
       if (!methodsRes.ok) {
         // 支払方法INSERT失敗 → payment_items・payment・bookingをロールバック
-        await fetch(`${SUPABASE_URL}/rest/v1/payment_items?payment_id=eq.${paymentId}`, { method: "DELETE", headers });
-        await fetch(`${SUPABASE_URL}/rest/v1/payments?id=eq.${paymentId}`, { method: "DELETE", headers });
-        await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${bookingId}`, { method: "DELETE", headers });
+        await dbFetch(`${DB_URL}/rest/v1/payment_items?payment_id=eq.${paymentId}`, { method: "DELETE", headers });
+        await dbFetch(`${DB_URL}/rest/v1/payments?id=eq.${paymentId}`, { method: "DELETE", headers });
+        await dbFetch(`${DB_URL}/rest/v1/bookings?id=eq.${bookingId}`, { method: "DELETE", headers });
         alert("支払方法の登録に失敗しました。登録を取り消しました。ステータス：" + methodsRes.status);
         setIsSavingDirectBooking(false);
         return;
       }
       // 物販のみは会計が完了しているので即 completed にして二重会計を防止
-      await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${bookingId}`, {
+      await dbFetch(`${DB_URL}/rest/v1/bookings?id=eq.${bookingId}`, {
         method: "PATCH", headers,
         body: JSON.stringify({ status: "completed", completed_at: new Date().toISOString() }),
       });
     } else {
       const course = courseMenus.find(c => c.id === f.course_id);
-      const bookingRes = await fetch(`${SUPABASE_URL}/rest/v1/bookings`, {
+      const bookingRes = await dbFetch(`${DB_URL}/rest/v1/bookings`, {
         method: "POST", headers,
         body: JSON.stringify({
           store_id: targetStoreId,
@@ -2791,7 +2803,7 @@ const handleAdminQrInput = async (value) => {
   const searchGiftCustomer = async (query) => {
     if (!query) { setGiftCustomerResult(null); return; }
     const kw = encodeURIComponent(sanitizeSearch(query));
-    const data = await fetchJsonArray(`${SUPABASE_URL}/rest/v1/customers?or=(name.ilike.*${kw}*,tel.ilike.*${kw}*)&select=id,name,tel,email,notification_method,line_user_id&limit=5`, headers, "顧客の検索");
+    const data = await fetchJsonArray(`${DB_URL}/rest/v1/customers?or=(name.ilike.*${kw}*,tel.ilike.*${kw}*)&select=id,name,tel,email,notification_method,line_user_id&limit=5`, headers, "顧客の検索");
     if (data === null) return; // 失敗したら前の状態を保つ（「該当なし」にしない）
     setGiftCustomerResult(data);
   };
@@ -2836,13 +2848,13 @@ const handleAdminQrInput = async (value) => {
 
   const useGiftTicketByCount = async (customerId) => {
     const today = formatDate(new Date());
-    const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/gift_tickets?customer_id=eq.${customerId}&status=eq.active&expires_at=gte.${today}&order=expires_at.asc&limit=1`,
+    const res = await dbFetch(
+      `${DB_URL}/rest/v1/gift_tickets?customer_id=eq.${customerId}&status=eq.active&expires_at=gte.${today}&order=expires_at.asc&limit=1`,
       { headers }
     );
     const data = await res.json();
     if (data && data.length > 0) {
-      await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?id=eq.${data[0].id}`, {
+      await dbFetch(`${DB_URL}/rest/v1/gift_tickets?id=eq.${data[0].id}`, {
         method: "PATCH", headers,
         body: JSON.stringify({ status: "used", used_at: new Date().toISOString() }),
       });
@@ -2852,7 +2864,7 @@ const handleAdminQrInput = async (value) => {
   };
 
   const fetchAdminNotifications = async () => {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/admin_notifications?store_id=eq.${currentStore.id}&order=created_at.desc&limit=50`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/admin_notifications?store_id=eq.${currentStore.id}&order=created_at.desc&limit=50`, { headers });
     const data = await res.json();
     if (Array.isArray(data)) {
       setAdminNotifications(data);
@@ -2861,7 +2873,7 @@ const handleAdminQrInput = async (value) => {
   };
 
   const markAdminNotifRead = async () => {
-    await fetch(`${SUPABASE_URL}/rest/v1/admin_notifications?store_id=eq.${currentStore.id}&is_read=eq.false`, {
+    await dbFetch(`${DB_URL}/rest/v1/admin_notifications?store_id=eq.${currentStore.id}&is_read=eq.false`, {
       method: "PATCH", headers, body: JSON.stringify({ is_read: true }),
     });
     setUnreadAdminCount(0);
@@ -2869,7 +2881,7 @@ const handleAdminQrInput = async (value) => {
   };
 
   const fetchLineMessages = async () => {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/line_messages?order=created_at.desc&select=*,customers(name,customer_number)&limit=200`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/line_messages?order=created_at.desc&select=*,customers(name,customer_number)&limit=200`, { headers });
     const data = await res.json();
     if (Array.isArray(data)) {
       setLineMessages(data);
@@ -2889,7 +2901,7 @@ const handleAdminQrInput = async (value) => {
       alert("通信エラーでメッセージを送れませんでした。");
       return;
     }
-    await fetch(`${SUPABASE_URL}/rest/v1/line_messages`, {
+    await dbFetch(`${DB_URL}/rest/v1/line_messages`, {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -2905,7 +2917,7 @@ const handleAdminQrInput = async (value) => {
   };
 
   const markLineRead = async (lineUserId) => {
-    await fetch(`${SUPABASE_URL}/rest/v1/line_messages?line_user_id=eq.${lineUserId}&direction=eq.inbound&is_read=eq.false`, {
+    await dbFetch(`${DB_URL}/rest/v1/line_messages?line_user_id=eq.${lineUserId}&direction=eq.inbound&is_read=eq.false`, {
       method: "PATCH",
       headers,
       body: JSON.stringify({ is_read: true }),
@@ -2918,13 +2930,13 @@ const handleAdminQrInput = async (value) => {
   // 失敗時は一覧を差し替えずにエラー帯を出す（空や一部だけの一覧で「残高が無い」と誤認させない）。
   const fetchGiftHistory = async () => {
     // id を第2キーにして並びを固定し、分割の境目で重複・欠落が起きないようにする
-    const rows = await fetchAllRows(`${SUPABASE_URL}/rest/v1/gift_tickets?order=issued_at.desc,id.desc&select=*,customers(name,kana,customer_number)`, headers, "gifts");
+    const rows = await fetchAllRows(`${DB_URL}/rest/v1/gift_tickets?order=issued_at.desc,id.desc&select=*,customers(name,kana,customer_number)`, headers, "gifts");
     if (rows === null) { setGiftHistoryError(true); return; }
     setGiftHistoryError(false);
     setGiftHistory(rows);
   };
   const fetchNotifications = async () => {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/notifications?store_id=eq.${currentStore.id}&order=created_at.desc&limit=50`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/notifications?store_id=eq.${currentStore.id}&order=created_at.desc&limit=50`, { headers });
     const data = await res.json();
     setNotifications(Array.isArray(data) ? data : []);
   };
@@ -2933,14 +2945,14 @@ const handleAdminQrInput = async (value) => {
   const notifyCustomerOfBooking = async ({ customerId, storeId, title, body }) => {
     if (!customerId) return;
     try {
-      const cRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${customerId}&select=id,name,email,notification_method,line_user_id`, { headers });
+      const cRes = await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${customerId}&select=id,name,email,notification_method,line_user_id`, { headers });
       const rows = await cRes.json();
       const c = Array.isArray(rows) ? rows[0] : null;
       // LINE未連携の方はメールアドレスがあればメールで届ける（/api/_lib/server.js の contactChannel と同じ考え方）
       const method = !c || c.notification_method === "none" ? "none"
         : (c.notification_method === "line" && c.line_user_id) ? "line"
         : c.email ? "email" : "none";
-      await fetch(`${SUPABASE_URL}/rest/v1/notifications`, {
+      await dbFetch(`${DB_URL}/rest/v1/notifications`, {
         method: "POST", headers,
         body: JSON.stringify({ customer_id: customerId, store_id: storeId, title, body, is_read: false, sent_via: method === "none" ? "system" : method }),
       });
@@ -2972,20 +2984,20 @@ const handleAdminQrInput = async (value) => {
       if (notifyTarget === "all") {
         // 全顧客を分割取得する（以前は1,000人目以降に届いていなかった）。
         // 読み込めないときは一部の人だけに送らないよう、1通も送らずに止める
-        const rows = await fetchAllRows(`${SUPABASE_URL}/rest/v1/customers?select=id,name,email,notification_method,line_user_id&order=id.asc`, headers, "notifyAll");
+        const rows = await fetchAllRows(`${DB_URL}/rest/v1/customers?select=id,name,email,notification_method,line_user_id&order=id.asc`, headers, "notifyAll");
         if (rows === null) {
           alert("顧客の読み込みに失敗したため、送信を中止しました（1通も送っていません）。ページを再読み込みしてからもう一度お試しください。");
           return;
         }
         targetCustomers = rows;
       } else if (notifyTarget === "individual" && notifyCustomerId) {
-        const res = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${notifyCustomerId}&select=id,name,email,notification_method,line_user_id`, { headers });
+        const res = await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${notifyCustomerId}&select=id,name,email,notification_method,line_user_id`, { headers });
         targetCustomers = await res.json();
       }
 
       for (const customer of targetCustomers) {
         // notificationsテーブルに保存
-        await fetch(`${SUPABASE_URL}/rest/v1/notifications`, {
+        await dbFetch(`${DB_URL}/rest/v1/notifications`, {
           method: "POST", headers,
           body: JSON.stringify({
             store_id: currentStore.id,
@@ -3030,7 +3042,7 @@ const handleAdminQrInput = async (value) => {
   const searchNotifyCustomer = async (query) => {
     if (!query) { setNotifyCustomerResult(null); return; }
     const kw = encodeURIComponent(sanitizeSearch(query));
-    const url = `${SUPABASE_URL}/rest/v1/customers?or=(name.ilike.*${kw}*,kana.ilike.*${kw}*,tel.ilike.*${kw}*,customer_number.ilike.*${kw}*)&is_deleted=eq.false&select=id,customer_number,name,tel,email,line_user_id,notification_method&order=customer_number.asc&limit=30`;
+    const url = `${DB_URL}/rest/v1/customers?or=(name.ilike.*${kw}*,kana.ilike.*${kw}*,tel.ilike.*${kw}*,customer_number.ilike.*${kw}*)&is_deleted=eq.false&select=id,customer_number,name,tel,email,line_user_id,notification_method&order=customer_number.asc&limit=30`;
     const data = await fetchJsonArray(url, headers, "顧客の検索");
     if (data === null) { setNotifySearchError(true); setNotifyCustomerResult(null); return; }
     setNotifySearchError(false);
@@ -3044,11 +3056,11 @@ const handleAdminQrInput = async (value) => {
     const lastDay = new Date(year, month.getMonth()+1, 0).getDate();
     const to = `${year}-${m}-${String(lastDay).padStart(2,"0")}`;
     // 予約がある日を取得
-    const bRes = await fetch(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=gte.${from}&booking_date=lte.${to}&status=in.(confirmed,received,treatment_done)&select=booking_date`, { headers });
+    const bRes = await dbFetch(`${DB_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=gte.${from}&booking_date=lte.${to}&status=in.(confirmed,received,treatment_done)&select=booking_date`, { headers });
     const bData = await bRes.json();
     setMonthBookingDates(new Set(Array.isArray(bData) ? bData.map(b => b.booking_date) : []));
     // シフトがある日を取得
-    const sRes = await fetch(`${SUPABASE_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&work_date=gte.${from}&work_date=lte.${to}&select=work_date`, { headers });
+    const sRes = await dbFetch(`${DB_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&work_date=gte.${from}&work_date=lte.${to}&select=work_date`, { headers });
     const sData = await sRes.json();
     const shiftDates = new Set(Array.isArray(sData) ? sData.map(s => s.work_date) : []);
     // シフトがない日をグレーアウト対象に
@@ -3067,13 +3079,13 @@ const handleAdminQrInput = async (value) => {
     const today = formatDate(new Date());
     // どれか1つでも取得に失敗したら、前の表示を保ってカレンダーに帯を出す（金券マークが消えて「金券なし」に見えるため）
     // 1) 対象顧客の共有グループを1回で取得
-    const customers = await fetchJsonArray(`${SUPABASE_URL}/rest/v1/customers?id=in.(${ids.join(",")})&select=id,share_group_id`, headers, "予約カードの金券：顧客の取得");
+    const customers = await fetchJsonArray(`${DB_URL}/rest/v1/customers?id=in.(${ids.join(",")})&select=id,share_group_id`, headers, "予約カードの金券：顧客の取得");
     if (customers === null) { setBookingTicketInfoError(true); return; }
     const groupIds = [...new Set(customers.map(c => c.share_group_id).filter(Boolean))];
     // 2) 共有グループがあれば、そのメンバー全員を1回で取得
     const membersByGroup = {};
     if (groupIds.length > 0) {
-      const groupData = await fetchJsonArray(`${SUPABASE_URL}/rest/v1/customers?share_group_id=in.(${groupIds.join(",")})&select=id,share_group_id`, headers, "予約カードの金券：共有グループの取得");
+      const groupData = await fetchJsonArray(`${DB_URL}/rest/v1/customers?share_group_id=in.(${groupIds.join(",")})&select=id,share_group_id`, headers, "予約カードの金券：共有グループの取得");
       if (groupData === null) { setBookingTicketInfoError(true); return; }
       {
         groupData.forEach(m => {
@@ -3085,7 +3097,7 @@ const handleAdminQrInput = async (value) => {
     // 3) 金券を1回で取得（statusは絞らず、集計はクライアント側で行う）
     const ticketIds = new Set(ids);
     Object.values(membersByGroup).forEach(list => list.forEach(id => ticketIds.add(id)));
-    const tickets = await fetchJsonArray(`${SUPABASE_URL}/rest/v1/gift_tickets?customer_id=in.(${[...ticketIds].join(",")})&select=customer_id,ticket_type,status,expires_at`, headers, "予約カードの金券：金券の取得");
+    const tickets = await fetchJsonArray(`${DB_URL}/rest/v1/gift_tickets?customer_id=in.(${[...ticketIds].join(",")})&select=customer_id,ticket_type,status,expires_at`, headers, "予約カードの金券：金券の取得");
     if (tickets === null) { setBookingTicketInfoError(true); return; }
     // 顧客ごとに集計（cancelledは歴にも残枚数にも含めない／期限切れは残枚数に含めない）
     const perCustomer = {};
@@ -3159,14 +3171,14 @@ const handleAdminQrInput = async (value) => {
     const d = formatDate(date);
     const key = `${subStoreId}_${d}`;
     // 1つの通信エラーで全部が止まらないよう、それぞれ失敗を null として受ける
-    const get = (url) => fetch(url, { headers, cache: "no-store" })
+    const get = (url) => dbFetch(url, { headers, cache: "no-store" })
       .then(async res => ({ ok: res.ok, status: res.status, data: await res.json().catch(() => null) }))
       .catch(e => ({ ok: false, status: 0, data: null, error: e }));
     const [staffR, bookR, shiftR, blockR] = await Promise.all([
-      get(`${SUPABASE_URL}/rest/v1/staff_members?store_id=eq.${subStoreId}&order=sort_order.asc`),
-      get(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${subStoreId}&booking_date=eq.${d}&select=*,customers(name,tel,kana,email,line_user_id,customer_number)`),
-      get(`${SUPABASE_URL}/rest/v1/shifts?store_id=eq.${subStoreId}&work_date=eq.${d}`),
-      get(`${SUPABASE_URL}/rest/v1/blocks?store_id=eq.${subStoreId}&block_date=eq.${d}`),
+      get(`${DB_URL}/rest/v1/staff_members?store_id=eq.${subStoreId}&order=sort_order.asc`),
+      get(`${DB_URL}/rest/v1/bookings?store_id=eq.${subStoreId}&booking_date=eq.${d}&select=*,customers(name,tel,kana,email,line_user_id,customer_number)`),
+      get(`${DB_URL}/rest/v1/shifts?store_id=eq.${subStoreId}&work_date=eq.${d}`),
+      get(`${DB_URL}/rest/v1/blocks?store_id=eq.${subStoreId}&block_date=eq.${d}`),
     ]);
     // スタッフ・シフト・ブロックは、取得に失敗したら（通信エラー・HTTPエラー・配列でない応答）前の値を保ち、カレンダーに帯を出す。
     // 以前は HTTPエラーのとき空配列で上書きしており、スタッフ行が消える・シフトが空に見える事故につながった（本院と同じ扱い）。
@@ -3340,46 +3352,46 @@ const handleAdminQrInput = async (value) => {
   const saveStaff = async () => {
     if (!editingStaff?.name) return;
     if (editingStaff.id) {
-      await fetch(`${SUPABASE_URL}/rest/v1/staff_members?id=eq.${editingStaff.id}`, { method: "PATCH", headers, body: JSON.stringify({ name: editingStaff.name, title: editingStaff.title, specialty: editingStaff.specialty, is_active: editingStaff.is_active }) });
+      await dbFetch(`${DB_URL}/rest/v1/staff_members?id=eq.${editingStaff.id}`, { method: "PATCH", headers, body: JSON.stringify({ name: editingStaff.name, title: editingStaff.title, specialty: editingStaff.specialty, is_active: editingStaff.is_active }) });
     } else {
-      await fetch(`${SUPABASE_URL}/rest/v1/staff_members`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, name: editingStaff.name, title: editingStaff.title, specialty: editingStaff.specialty, is_active: true, sort_order: staffMembers.length + 1 }) });
+      await dbFetch(`${DB_URL}/rest/v1/staff_members`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, name: editingStaff.name, title: editingStaff.title, specialty: editingStaff.specialty, is_active: true, sort_order: staffMembers.length + 1 }) });
     }
     await fetchStaffMembers();
     setEditingStaff(null);
   };
 
   const deleteStaff = async (id) => {
-    await fetch(`${SUPABASE_URL}/rest/v1/staff_members?id=eq.${id}`, { method: "DELETE", headers });
+    await dbFetch(`${DB_URL}/rest/v1/staff_members?id=eq.${id}`, { method: "DELETE", headers });
     await fetchStaffMembers();
   };
 
   const saveCourse = async () => {
     if (!editingCourse?.name) return;
     if (editingCourse.id) {
-      await fetch(`${SUPABASE_URL}/rest/v1/course_menus?id=eq.${editingCourse.id}`, { method: "PATCH", headers, body: JSON.stringify({ name: editingCourse.name, duration: editingCourse.duration, price: parseInt(editingCourse.price), description: editingCourse.description, is_active: editingCourse.is_active, is_first_only: editingCourse.is_first_only, category: editingCourse.category || "整体" }) });    } else {
-      await fetch(`${SUPABASE_URL}/rest/v1/course_menus`, { method: "POST", headers, body: JSON.stringify({ name: editingCourse.name, duration: editingCourse.duration, price: parseInt(editingCourse.price), description: editingCourse.description, is_active: true, is_first_only: editingCourse.is_first_only || false, sort_order: courseMenus.length + 1, category: editingCourse.category || "整体" }) });    }
+      await dbFetch(`${DB_URL}/rest/v1/course_menus?id=eq.${editingCourse.id}`, { method: "PATCH", headers, body: JSON.stringify({ name: editingCourse.name, duration: editingCourse.duration, price: parseInt(editingCourse.price), description: editingCourse.description, is_active: editingCourse.is_active, is_first_only: editingCourse.is_first_only, category: editingCourse.category || "整体" }) });    } else {
+      await dbFetch(`${DB_URL}/rest/v1/course_menus`, { method: "POST", headers, body: JSON.stringify({ name: editingCourse.name, duration: editingCourse.duration, price: parseInt(editingCourse.price), description: editingCourse.description, is_active: true, is_first_only: editingCourse.is_first_only || false, sort_order: courseMenus.length + 1, category: editingCourse.category || "整体" }) });    }
     await fetchCourseMenus();
     setEditingCourse(null);
   };
 
   const deleteCourse = async (id) => {
-    await fetch(`${SUPABASE_URL}/rest/v1/course_menus?id=eq.${id}`, { method: "DELETE", headers });
+    await dbFetch(`${DB_URL}/rest/v1/course_menus?id=eq.${id}`, { method: "DELETE", headers });
     await fetchCourseMenus();
   };
 
   const saveProduct = async () => {
     if (!editingProduct?.name) return;
     if (editingProduct.id) {
-      await fetch(`${SUPABASE_URL}/rest/v1/products?id=eq.${editingProduct.id}`, { method: "PATCH", headers, body: JSON.stringify({ name: editingProduct.name, price: parseInt(editingProduct.price), category: editingProduct.category, is_active: editingProduct.is_active }) });
+      await dbFetch(`${DB_URL}/rest/v1/products?id=eq.${editingProduct.id}`, { method: "PATCH", headers, body: JSON.stringify({ name: editingProduct.name, price: parseInt(editingProduct.price), category: editingProduct.category, is_active: editingProduct.is_active }) });
     } else {
-      await fetch(`${SUPABASE_URL}/rest/v1/products`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, name: editingProduct.name, price: parseInt(editingProduct.price), category: editingProduct.category, is_active: true, sort_order: products.length + 1 }) });
+      await dbFetch(`${DB_URL}/rest/v1/products`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, name: editingProduct.name, price: parseInt(editingProduct.price), category: editingProduct.category, is_active: true, sort_order: products.length + 1 }) });
     }
     await fetchProducts();
     setEditingProduct(null);
   };
 
   const deleteProduct = async (id) => {
-    await fetch(`${SUPABASE_URL}/rest/v1/products?id=eq.${id}`, { method: "DELETE", headers });
+    await dbFetch(`${DB_URL}/rest/v1/products?id=eq.${id}`, { method: "DELETE", headers });
     await fetchProducts();
   };
 
@@ -3391,11 +3403,11 @@ const handleAdminQrInput = async (value) => {
     try {
       let res;
       if (editingSubMenu.id) {
-        res = await fetch(`${SUPABASE_URL}/rest/v1/sub_menus?id=eq.${editingSubMenu.id}`, { method: "PATCH", headers, body: JSON.stringify({ name: editingSubMenu.name, price: parseInt(editingSubMenu.price) || 0, is_active: editingSubMenu.is_active !== false }) });
+        res = await dbFetch(`${DB_URL}/rest/v1/sub_menus?id=eq.${editingSubMenu.id}`, { method: "PATCH", headers, body: JSON.stringify({ name: editingSubMenu.name, price: parseInt(editingSubMenu.price) || 0, is_active: editingSubMenu.is_active !== false }) });
       } else {
         const body = { store_id: String(currentStore.id), name: editingSubMenu.name, price: parseInt(editingSubMenu.price) || 0, is_active: true, sort_order: subMenus.length + 1 };
         console.log("[saveSubMenu] POST body:", body);
-        res = await fetch(`${SUPABASE_URL}/rest/v1/sub_menus`, { method: "POST", headers, body: JSON.stringify(body) });
+        res = await dbFetch(`${DB_URL}/rest/v1/sub_menus`, { method: "POST", headers, body: JSON.stringify(body) });
       }
       if (!res.ok) {
         const errText = await res.text();
@@ -3412,7 +3424,7 @@ const handleAdminQrInput = async (value) => {
   };
 
   const deleteSubMenu = async (id) => {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/sub_menus?id=eq.${id}`, { method: "DELETE", headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/sub_menus?id=eq.${id}`, { method: "DELETE", headers });
     if (!res.ok) {
       const errText = await res.text();
       alert(`削除失敗 (${res.status})\n${errText}`);
@@ -3439,7 +3451,7 @@ const handleAdminQrInput = async (value) => {
         "bookings.status=eq.completed", `bookings.booking_date=lt.${S}`, "bookings.limit=1",
         `payments.or=(sales_date.lt.${S},sales_date.is.null)`, "payments.order=sales_date.asc.nullslast", "payments.limit=20",
       ].join("&");
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/customers?${q}`, { headers, cache: "no-store" });
+      const res = await dbFetch(`${DB_URL}/rest/v1/customers?${q}`, { headers, cache: "no-store" });
       const data = await res.json().catch(() => null);
       if (!res.ok || !Array.isArray(data)) throw new Error(`customers ${res.status} ${JSON.stringify(data)?.slice(0, 200)}`);
       if (data.length !== 1) throw new Error(`顧客が見つかりません（${data.length}件）`);
@@ -3490,12 +3502,12 @@ const handleAdminQrInput = async (value) => {
     if (booking.customer_id) fetchCustomerTickets(booking.customer_id);
     // 物販のみ予約は既存の payment_items を読み込んで商品名を復元する
     if (!booking.course_id && booking.course_name === "物販") {
-      fetch(`${SUPABASE_URL}/rest/v1/payments?booking_id=eq.${booking.id}&order=created_at.desc&limit=1`, {
-        headers: { "apikey": SUPABASE_KEY, "Authorization": "Bearer " + SUPABASE_KEY }
+      dbFetch(`${DB_URL}/rest/v1/payments?booking_id=eq.${booking.id}&order=created_at.desc&limit=1`, {
+        headers
       }).then(r => r.json()).then(payData => {
         if (payData && payData[0]) {
-          fetch(`${SUPABASE_URL}/rest/v1/payment_items?payment_id=eq.${payData[0].id}`, {
-            headers: { "apikey": SUPABASE_KEY, "Authorization": "Bearer " + SUPABASE_KEY }
+          dbFetch(`${DB_URL}/rest/v1/payment_items?payment_id=eq.${payData[0].id}`, {
+            headers
           }).then(r => r.json()).then(items => {
             setCheckoutItems(Array.isArray(items) && items.length > 0
               ? items.map(i => ({ type: i.item_type || "product", name: i.item_name, price: i.price, quantity: i.quantity }))
@@ -3511,8 +3523,8 @@ const handleAdminQrInput = async (value) => {
       setCheckoutItems([courseCheckoutItem(course, booking)]);
     }
     if (booking.connected_booking_id && booking.status !== "completed") {
-      fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${booking.connected_booking_id}&select=*,customers(name)`, {
-        headers: { "apikey": SUPABASE_KEY, "Authorization": "Bearer " + SUPABASE_KEY }
+      dbFetch(`${DB_URL}/rest/v1/bookings?id=eq.${booking.connected_booking_id}&select=*,customers(name)`, {
+        headers
       }).then(r => r.json()).then(data => {
         if (data && data[0] && data[0].status !== "completed") {
           setConnectedBooking(data[0]);
@@ -3605,7 +3617,7 @@ const handleAdminQrInput = async (value) => {
   // 会計はすでに確定しているので、何が起きても例外は外に出さず console.error にとどめる。
   const assignCustomerNumberAfterPayment = async (customerId, storeId, paymentId) => {
     const readCustomer = async () => {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${customerId}&select=id,customer_number`, { headers, cache: "no-store" });
+      const res = await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${customerId}&select=id,customer_number`, { headers, cache: "no-store" });
       const data = await res.json().catch(() => null);
       if (!res.ok || !Array.isArray(data) || !data[0]) throw new Error(`顧客番号を確認できませんでした（${res.status}）`);
       return data[0];
@@ -3615,7 +3627,7 @@ const handleAdminQrInput = async (value) => {
       // すでに番号がある・確認できないときは採番を呼ばない（番号が変わるのを防ぐ）。
       let customer = await readCustomer();
       if (!customerNumberOf(customer)) {
-        const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/assign_customer_number`, {
+        const res = await dbFetch(`${DB_URL}/rest/v1/rpc/assign_customer_number`, {
           method: "POST", headers,
           body: JSON.stringify({ p_customer_id: customerId, p_store_id: storeId }),
         });
@@ -3660,7 +3672,7 @@ const handleAdminQrInput = async (value) => {
     for (const item of checkoutItems.filter(i => i.ticketGroupId)) {
       let found = null;
       try {
-        const res = await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?purchase_group_id=eq.${item.ticketGroupId}&select=id`, { headers });
+        const res = await dbFetch(`${DB_URL}/rest/v1/gift_tickets?purchase_group_id=eq.${item.ticketGroupId}&select=id`, { headers });
         const data = res.ok ? await res.json() : null;
         if (Array.isArray(data)) found = data.length;
       } catch (e) {
@@ -3673,7 +3685,7 @@ const handleAdminQrInput = async (value) => {
         return;
       }
     }
-    const paymentRes = await fetch(`${SUPABASE_URL}/rest/v1/payments`, {
+    const paymentRes = await dbFetch(`${DB_URL}/rest/v1/payments`, {
       method: "POST", headers,
       body: JSON.stringify({ store_id: currentStore.id, customer_id: checkoutBooking?.customer_id || null, booking_id: checkoutBooking?.id || null, sales_date: checkoutSalesDate || checkoutBooking?.booking_date || jstToday(), subtotal, discount: checkoutDiscount, discount_reason: checkoutDiscountReason, total, payment_method: checkoutPaymentMethods.map(p => p.method).join(","), payment_status: "paid", notes: checkoutNote }),
     });
@@ -3681,11 +3693,11 @@ const handleAdminQrInput = async (value) => {
     const paymentId = paymentData[0]?.id;
     if (paymentId) {
       for (const item of checkoutItems) {
-        await fetch(`${SUPABASE_URL}/rest/v1/payment_items`, { method: "POST", headers, body: JSON.stringify({ payment_id: paymentId, item_type: item.type, item_name: item.name, price: item.price, quantity: item.quantity }) });
+        await dbFetch(`${DB_URL}/rest/v1/payment_items`, { method: "POST", headers, body: JSON.stringify({ payment_id: paymentId, item_type: item.type, item_name: item.name, price: item.price, quantity: item.quantity }) });
       }
       for (const pm of resolvedPaymentMethods) {
         if (pm.amount > 0) {
-          await fetch(`${SUPABASE_URL}/rest/v1/payment_methods`, { method: "POST", headers, body: JSON.stringify({ payment_id: paymentId, method: pm.method, amount: pm.amount }) });
+          await dbFetch(`${DB_URL}/rest/v1/payment_methods`, { method: "POST", headers, body: JSON.stringify({ payment_id: paymentId, method: pm.method, amount: pm.amount }) });
         }
       }
     }
@@ -3702,7 +3714,7 @@ const handleAdminQrInput = async (value) => {
         const usedAt = new Date().toISOString();
         const beforeState = stateNow;
         for (const t of targets) {
-          await fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?id=eq.${t.id}`, { method: "PATCH", headers, body: JSON.stringify({ status: "used", used_at: usedAt, booking_id: checkoutBooking?.id || null }) });
+          await dbFetch(`${DB_URL}/rest/v1/gift_tickets?id=eq.${t.id}`, { method: "PATCH", headers, body: JSON.stringify({ status: "used", used_at: usedAt, booking_id: checkoutBooking?.id || null }) });
         }
         stateNow = await captureGiftTicketState(ticketCustomerId);
         await logGiftTicketAction("use", ticketCustomerId, beforeState, stateNow);
@@ -3724,17 +3736,17 @@ const handleAdminQrInput = async (value) => {
       if (ticketCustomerId) await fetchCustomerTickets(ticketCustomerId);
     }
     if (checkoutBooking) {
-      await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${checkoutBooking.id}`, { method: "PATCH", headers, body: JSON.stringify({ status: "completed", completed_at: new Date().toISOString() }) });
+      await dbFetch(`${DB_URL}/rest/v1/bookings?id=eq.${checkoutBooking.id}`, { method: "PATCH", headers, body: JSON.stringify({ status: "completed", completed_at: new Date().toISOString() }) });
       if (includeConnectedBooking && connectedBooking) {
-        await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${connectedBooking.id}`, { method: "PATCH", headers, body: JSON.stringify({ status: "completed", completed_at: new Date().toISOString() }) });
+        await dbFetch(`${DB_URL}/rest/v1/bookings?id=eq.${connectedBooking.id}`, { method: "PATCH", headers, body: JSON.stringify({ status: "completed", completed_at: new Date().toISOString() }) });
       }
       // ポイント加算（施術メニューが POINT_MIN_COURSE_PRICE 円を超える会計だけ。物販のみ・それ以下の施術では加算しない）
       if (checkoutBooking.customer_id && isPointEligibleItems(checkoutItems)) {
-        const ptRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${checkoutBooking.customer_id}&select=points`, { headers });
+        const ptRes = await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${checkoutBooking.customer_id}&select=points`, { headers });
         const ptData = await ptRes.json();
         const currentPoints = ptData[0]?.points || 0;
         const newPoints = currentPoints + 1;
-        await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${checkoutBooking.customer_id}`, {
+        await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${checkoutBooking.customer_id}`, {
           method: "PATCH", headers,
           body: JSON.stringify({ points: newPoints }),
         });
@@ -3748,9 +3760,9 @@ const handleAdminQrInput = async (value) => {
           try {
             const notesMark = encodeURIComponent(checkoutIssueNotes(POINT_REWARD_CHECKOUT_ACTION, checkoutBooking.id));
             const [byNotes, byBooking, byLog] = await Promise.all([
-              fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?notes=eq.${notesMark}&select=id&limit=1`, { headers }),
-              fetch(`${SUPABASE_URL}/rest/v1/gift_tickets?booking_id=eq.${checkoutBooking.id}&checkout_action=eq.${POINT_REWARD_CHECKOUT_ACTION}&select=id&limit=1`, { headers }),
-              fetch(`${SUPABASE_URL}/rest/v1/gift_ticket_logs?action=eq.point_reward&customer_id=eq.${checkoutBooking.customer_id}&after_state->>reward_booking_id=eq.${checkoutBooking.id}&select=id&limit=1`, { headers }),
+              dbFetch(`${DB_URL}/rest/v1/gift_tickets?notes=eq.${notesMark}&select=id&limit=1`, { headers }),
+              dbFetch(`${DB_URL}/rest/v1/gift_tickets?booking_id=eq.${checkoutBooking.id}&checkout_action=eq.${POINT_REWARD_CHECKOUT_ACTION}&select=id&limit=1`, { headers }),
+              dbFetch(`${DB_URL}/rest/v1/gift_ticket_logs?action=eq.point_reward&customer_id=eq.${checkoutBooking.customer_id}&after_state->>reward_booking_id=eq.${checkoutBooking.id}&select=id&limit=1`, { headers }),
             ]);
             if (!byNotes.ok || !byBooking.ok || !byLog.ok) throw new Error(`${byNotes.status}/${byBooking.status}/${byLog.status}`);
             const found = await Promise.all([byNotes.json(), byBooking.json(), byLog.json()]);
@@ -3809,7 +3821,7 @@ const handleAdminQrInput = async (value) => {
   // シフトの変更でシフト外になる予約を洗い出す（施術前の予約のみ）。
   // newShiftOf(date, staffId) は変更後のシフト（休みなら null）を返す。予約データ自体は変更しない。
   const findBookingsOutsideNewShifts = async (from, to, newShiftOf) => {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=gte.${from}&booking_date=lte.${to}&status=in.(confirmed,received,treatment_done)&select=id,booking_date,booking_time,staff_id,staff_name,course_name,customers(name)&order=booking_date.asc,booking_time.asc`, { headers });
+    const res = await dbFetch(`${DB_URL}/rest/v1/bookings?store_id=eq.${currentStore.id}&booking_date=gte.${from}&booking_date=lte.${to}&status=in.(confirmed,received,treatment_done)&select=id,booking_date,booking_time,staff_id,staff_name,course_name,customers(name)&order=booking_date.asc,booking_time.asc`, { headers });
     if (!res.ok) throw new Error(`予約の取得に失敗しました（${res.status}）`);
     const data = await res.json();
     return (Array.isArray(data) ? data : []).filter(b => {
@@ -3850,18 +3862,18 @@ const handleAdminQrInput = async (value) => {
         if (!confirmBookingsOutsideShift(affected)) return;
       }
       if (type === "休み") {
-        await fetch(`${SUPABASE_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&staff_id=eq.${staffId}&work_date=eq.${date}`, { method: "DELETE", headers });
+        await dbFetch(`${DB_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&staff_id=eq.${staffId}&work_date=eq.${date}`, { method: "DELETE", headers });
       } else if (type === "休院") {
         if (!existingClosed) {
-          const res = await fetch(`${SUPABASE_URL}/rest/v1/shifts`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, staff_id: "closed", work_date: date, start_time: "00:00", end_time: "00:00" }) });
+          const res = await dbFetch(`${DB_URL}/rest/v1/shifts`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, staff_id: "closed", work_date: date, start_time: "00:00", end_time: "00:00" }) });
           // UNIQUE制約で競合した場合などは画面を壊さずログのみ
           if (!res.ok) console.error("シフト登録に失敗しました", res.status, await res.text().catch(() => ""));
         }
       } else if (type === "休院解除") {
-        if (existingClosed) await fetch(`${SUPABASE_URL}/rest/v1/shifts?id=eq.${existingClosed.id}`, { method: "DELETE", headers });
+        if (existingClosed) await dbFetch(`${DB_URL}/rest/v1/shifts?id=eq.${existingClosed.id}`, { method: "DELETE", headers });
       } else {
-        await fetch(`${SUPABASE_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&staff_id=eq.${staffId}&work_date=eq.${date}`, { method: "DELETE", headers });
-        const res = await fetch(`${SUPABASE_URL}/rest/v1/shifts`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, staff_id: staffId, work_date: date, start_time: startTime, end_time: endTime }) });
+        await dbFetch(`${DB_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&staff_id=eq.${staffId}&work_date=eq.${date}`, { method: "DELETE", headers });
+        const res = await dbFetch(`${DB_URL}/rest/v1/shifts`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, staff_id: staffId, work_date: date, start_time: startTime, end_time: endTime }) });
         // UNIQUE制約で競合した場合などは画面を壊さずログのみ
         if (!res.ok) console.error("シフト登録に失敗しました", res.status, await res.text().catch(() => ""));
       }
@@ -3875,9 +3887,9 @@ const handleAdminQrInput = async (value) => {
     if (!newPlanName.trim()) return;
     const planData = editingPlan?.plan_data || {};
     if (editingPlan?.id) {
-      await fetch(`${SUPABASE_URL}/rest/v1/shift_plans?id=eq.${editingPlan.id}`, { method: "PATCH", headers, body: JSON.stringify({ plan_name: newPlanName, plan_data: planData }) });
+      await dbFetch(`${DB_URL}/rest/v1/shift_plans?id=eq.${editingPlan.id}`, { method: "PATCH", headers, body: JSON.stringify({ plan_name: newPlanName, plan_data: planData }) });
     } else {
-      await fetch(`${SUPABASE_URL}/rest/v1/shift_plans`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, plan_name: newPlanName, plan_data: planData }) });
+      await dbFetch(`${DB_URL}/rest/v1/shift_plans`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, plan_name: newPlanName, plan_data: planData }) });
     }
     await fetchShiftPlans();
     setEditingPlan(null);
@@ -3885,7 +3897,7 @@ const handleAdminQrInput = async (value) => {
   };
 
   const deletePlan = async (id) => {
-    await fetch(`${SUPABASE_URL}/rest/v1/shift_plans?id=eq.${id}`, { method: "DELETE", headers });
+    await dbFetch(`${DB_URL}/rest/v1/shift_plans?id=eq.${id}`, { method: "DELETE", headers });
     await fetchShiftPlans();
   };
 
@@ -3917,8 +3929,8 @@ const handleAdminQrInput = async (value) => {
           const dayData = planData[staffId]?.[dayOfWeek];
           if (!dayData?.enabled) continue;
           // 万一二重実行されても重複が残らないよう、既存レコードを削除してからINSERT（saveShiftと同じ方式）
-          await fetch(`${SUPABASE_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&staff_id=eq.${staffId}&work_date=eq.${dateStr}`, { method: "DELETE", headers });
-          await fetch(`${SUPABASE_URL}/rest/v1/shifts`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, staff_id: staffId, work_date: dateStr, start_time: dayData.start || "10:00", end_time: dayData.end || "19:30" }) });
+          await dbFetch(`${DB_URL}/rest/v1/shifts?store_id=eq.${currentStore.id}&staff_id=eq.${staffId}&work_date=eq.${dateStr}`, { method: "DELETE", headers });
+          await dbFetch(`${DB_URL}/rest/v1/shifts`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, staff_id: staffId, work_date: dateStr, start_time: dayData.start || "10:00", end_time: dayData.end || "19:30" }) });
         }
         d.setDate(d.getDate() + 1);
       }
@@ -3954,9 +3966,9 @@ const handleAdminQrInput = async (value) => {
     const d = formatDate(selectedDate);
     const ext = extensions[0];
     if (ext) {
-      await fetch(`${SUPABASE_URL}/rest/v1/time_extensions?id=eq.${ext.id}`, { method: "PATCH", headers, body: JSON.stringify({ [type]: !ext[type] }) });
+      await dbFetch(`${DB_URL}/rest/v1/time_extensions?id=eq.${ext.id}`, { method: "PATCH", headers, body: JSON.stringify({ [type]: !ext[type] }) });
     } else {
-      await fetch(`${SUPABASE_URL}/rest/v1/time_extensions`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, extension_date: d, [type]: true }) });
+      await dbFetch(`${DB_URL}/rest/v1/time_extensions`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, extension_date: d, [type]: true }) });
     }
     fetchExtensions(selectedDate);
   };
@@ -3972,7 +3984,7 @@ const handleAdminQrInput = async (value) => {
     }[status];
     const updateData = { status };
     if (timestampField) updateData[timestampField] = now;
-    await fetch(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${id}`, { method: "PATCH", headers, body: JSON.stringify(updateData) });
+    await dbFetch(`${DB_URL}/rest/v1/bookings?id=eq.${id}`, { method: "PATCH", headers, body: JSON.stringify(updateData) });
     fetchMonthCalendarData(currentMonth);
 
     // 顧客番号は受付では付けない（会計の確定時に付ける。assignCustomerNumberAfterPayment）
@@ -4022,9 +4034,9 @@ const handleAdminQrInput = async (value) => {
     const field = fieldMap[time];
     const currentVal = ext?.[field] || false;
     if (ext) {
-      await fetch(`${SUPABASE_URL}/rest/v1/time_extensions?id=eq.${ext.id}`, { method: "PATCH", headers, body: JSON.stringify({ [field]: !currentVal }) });
+      await dbFetch(`${DB_URL}/rest/v1/time_extensions?id=eq.${ext.id}`, { method: "PATCH", headers, body: JSON.stringify({ [field]: !currentVal }) });
     } else {
-      await fetch(`${SUPABASE_URL}/rest/v1/time_extensions`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, extension_date: d, [field]: true }) });
+      await dbFetch(`${DB_URL}/rest/v1/time_extensions`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, extension_date: d, [field]: true }) });
     }
     fetchExtensions(selectedDate);
   };
@@ -4051,9 +4063,9 @@ const handleAdminQrInput = async (value) => {
       }
     }
     if (ext) {
-      await fetch(`${SUPABASE_URL}/rest/v1/time_extensions?id=eq.${ext.id}`, { method: "PATCH", headers, body: JSON.stringify({ [field]: !currentVal }) });
+      await dbFetch(`${DB_URL}/rest/v1/time_extensions?id=eq.${ext.id}`, { method: "PATCH", headers, body: JSON.stringify({ [field]: !currentVal }) });
     } else {
-      await fetch(`${SUPABASE_URL}/rest/v1/time_extensions`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, extension_date: d, [field]: true }) });
+      await dbFetch(`${DB_URL}/rest/v1/time_extensions`, { method: "POST", headers, body: JSON.stringify({ store_id: currentStore.id, extension_date: d, [field]: true }) });
     }
     fetchExtensions(selectedDate);
   };
@@ -4165,6 +4177,18 @@ const handleAdminQrInput = async (value) => {
 
   return (
     <div style={{ minHeight: "100vh", background: "#f5f5f5", fontFamily: "'Noto Sans JP', sans-serif" }}>
+
+      {reloginOpen && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", zIndex: 10000, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+          <div style={{ background: "white", borderRadius: 20, padding: 32, width: "100%", maxWidth: 380 }}>
+            <div style={{ fontSize: 17, fontWeight: 700, color: "#3a5a3a", marginBottom: 8 }}>もう一度ログインしてください</div>
+            <div style={{ fontSize: 13, color: "#666", marginBottom: 16, lineHeight: 1.6 }}>ログインの有効期限（12時間）が切れました。直前の操作は保存されていないことがあります。ログイン後に確認してください。</div>
+            <input type="password" autoFocus value={reloginPassword} onChange={e => setReloginPassword(e.target.value)} onKeyDown={e => e.key === "Enter" && handleRelogin()} placeholder={`${currentStore?.name || ""}のパスワード`} style={{ width: "100%", padding: "12px 16px", borderRadius: 12, border: "2px solid #e8ddd0", fontSize: 14, boxSizing: "border-box", marginBottom: 12 }} />
+            {reloginError && <div style={{ color: "#e07070", fontSize: 13, marginBottom: 12, textAlign: "center" }}>{reloginError}</div>}
+            <button onClick={handleRelogin} style={{ width: "100%", padding: 14, borderRadius: 14, border: "none", background: "linear-gradient(135deg, #5a9e7a, #3a7a5a)", color: "white", fontSize: 15, fontWeight: 700, cursor: "pointer" }}>ログイン</button>
+          </div>
+        </div>
+      )}
 
       {directBookingModal && (
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onClick={() => { setDirectBookingModal(null); setDirectBookingMode("normal"); setDirectBookingProducts([{ name: "", price: "", quantity: 1 }]); setDirectBookingPayMethod("cash"); }}>
@@ -4404,7 +4428,7 @@ const handleAdminQrInput = async (value) => {
                     <div>
                     {/* 顧客番号は氏名の上に小さく出す。未設定（NULL・空文字）でも行は消さず「未設定」を薄く出す */}
                     <div style={{ fontSize: 11, color: "#888", marginBottom: 2 }}>顧客番号 {customerNumberOf(selectedBooking.customers) || <span style={{ color: "#bbb" }}>未設定</span>}</div>
-                    <div onClick={() => { const cid = selectedBooking.customer_id; setSelectedBooking(null); setCustomerTickets([]); fetchCustomerHistory(cid); fetchCustomerTickets(cid); fetch(SUPABASE_URL + "/rest/v1/customers?id=eq." + cid + "&select=*", { headers }).then(r => r.json()).then(d => { if (d && d[0]) { setSelectedCustomer(d[0]); fetchShareGroupMembers(d[0]); } }); }} style={{ fontSize: 13, color: "#5a9e7a", fontWeight: 700, cursor: "pointer", textDecoration: "underline" }}>{row.value} →</div>
+                    <div onClick={() => { const cid = selectedBooking.customer_id; setSelectedBooking(null); setCustomerTickets([]); fetchCustomerHistory(cid); fetchCustomerTickets(cid); dbFetch(DB_URL + "/rest/v1/customers?id=eq." + cid + "&select=*", { headers }).then(r => r.json()).then(d => { if (d && d[0]) { setSelectedCustomer(d[0]); fetchShareGroupMembers(d[0]); } }); }} style={{ fontSize: 13, color: "#5a9e7a", fontWeight: 700, cursor: "pointer", textDecoration: "underline" }}>{row.value} →</div>
                     </div>
                   ) : (
                     <div style={{ fontSize: 13, color: "#3a5a3a" }}>{row.value}</div>
@@ -4426,7 +4450,7 @@ const handleAdminQrInput = async (value) => {
             </div>
             <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
               {["confirmed", "received", "treatment_done", "cancelled"].map(s => (
-               <button key={s} onClick={async () => { await updateBookingStatus(selectedBooking.id, s); if (s === "received" && selectedBooking.customer_id) { const r = await fetch(SUPABASE_URL + "/rest/v1/customers?id=eq." + selectedBooking.customer_id, { headers }); const d = await r.json(); if (d[0]?.customer_number) alert("受付完了！顧客番号：" + d[0].customer_number); } if (s === "cancelled") setSelectedBooking(null); }} disabled={selectedBooking.status === "received" && s === "received"} style={{ flex: 1, padding: "10px", borderRadius: 10, border: "2px solid " + statusColor(s), background: selectedBooking.status === s ? statusColor(s) : "white", color: selectedBooking.status === s ? "white" : statusColor(s), fontSize: 11, fontWeight: 600, cursor: selectedBooking.status === "received" && s === "received" ? "not-allowed" : "pointer", opacity: selectedBooking.status === "received" && s === "received" ? 0.5 : 1 }}>{statusLabel(s)}</button>
+               <button key={s} onClick={async () => { await updateBookingStatus(selectedBooking.id, s); if (s === "received" && selectedBooking.customer_id) { const r = await dbFetch(DB_URL + "/rest/v1/customers?id=eq." + selectedBooking.customer_id, { headers }); const d = await r.json(); if (d[0]?.customer_number) alert("受付完了！顧客番号：" + d[0].customer_number); } if (s === "cancelled") setSelectedBooking(null); }} disabled={selectedBooking.status === "received" && s === "received"} style={{ flex: 1, padding: "10px", borderRadius: 10, border: "2px solid " + statusColor(s), background: selectedBooking.status === s ? statusColor(s) : "white", color: selectedBooking.status === s ? "white" : statusColor(s), fontSize: 11, fontWeight: 600, cursor: selectedBooking.status === "received" && s === "received" ? "not-allowed" : "pointer", opacity: selectedBooking.status === "received" && s === "received" ? 0.5 : 1 }}>{statusLabel(s)}</button>
               ))}
             </div>
             <button onClick={() => { setChangeBookingModal(selectedBooking); setChangeBookingForm({ staff_id: selectedBooking.staff_id, course_id: selectedBooking.course_id, booking_date: selectedBooking.booking_date, booking_time: selectedBooking.booking_time, course_duration: selectedBooking.course_duration || "30分" }); fetchStaffMembers(); fetchCourseMenus(); }} style={{ width: "100%", padding: "10px", borderRadius: 10, border: "2px solid #5a9e7a", background: "white", color: "#5a9e7a", fontSize: 13, fontWeight: 700, cursor: "pointer", marginBottom: 6 }}>📝 予約を変更する</button>
@@ -4814,7 +4838,7 @@ const handleAdminQrInput = async (value) => {
               <button onClick={() => printMemberCard(selectedCustomer)} style={{ padding: "6px 16px", borderRadius: 8, border: "2px solid #e07b39", background: "white", color: "#e07b39", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>🖨 カード印刷</button>
               <button onClick={() => setEditingCustomer({ ...selectedCustomer })} style={{ padding: "6px 16px", borderRadius: 8, border: "2px solid #5a9e7a", background: "white", color: "#5a9e7a", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>編集</button>
               {selectedCustomer.is_deleted ? (
-                <button onClick={async () => { await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${selectedCustomer.id}`, { method: "PATCH", headers, body: JSON.stringify({ is_deleted: false }) }); setSelectedCustomer(null); fetchCustomers(); }} style={{ padding: "6px 16px", borderRadius: 8, border: "2px solid #5a9e7a", background: "#5a9e7a", color: "white", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>復元</button>
+                <button onClick={async () => { await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${selectedCustomer.id}`, { method: "PATCH", headers, body: JSON.stringify({ is_deleted: false }) }); setSelectedCustomer(null); fetchCustomers(); }} style={{ padding: "6px 16px", borderRadius: 8, border: "2px solid #5a9e7a", background: "#5a9e7a", color: "white", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>復元</button>
               ) : (
                 <>
                   <button onClick={() => deleteCustomer(selectedCustomer.id, false)} style={{ padding: "6px 16px", borderRadius: 8, border: "2px solid #e07070", background: "white", color: "#e07070", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>非表示</button>
@@ -4919,7 +4943,7 @@ const handleAdminQrInput = async (value) => {
           <div style={{ display: "flex", gap: 12, marginTop: 8 }}>
             <button onClick={() => setEditingCustomer(null)} style={{ flex: 1, padding: "12px", borderRadius: 12, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>キャンセル</button>
             <button onClick={async () => {
-              await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${editingCustomer.id}`, {
+              await dbFetch(`${DB_URL}/rest/v1/customers?id=eq.${editingCustomer.id}`, {
                 method: "PATCH", headers,
                 body: JSON.stringify({
                   customer_number: editingCustomer.customer_number,
@@ -5366,7 +5390,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                   <div style={{ padding: "12px 16px", borderBottom: "1px solid #f0e8d8", fontSize: 13, fontWeight: 700, color: "#3a5a3a" }}>通知</div>
                   {adminNotifications.length === 0 && <div style={{ padding: 20, color: "#aaa", fontSize: 13, textAlign: "center" }}>通知なし</div>}
                   {adminNotifications.map(n => (
-                    <div key={n.id} onClick={async () => { if (!n.is_read) { await fetch(`${SUPABASE_URL}/rest/v1/admin_notifications?id=eq.${n.id}`, { method: "PATCH", headers, body: JSON.stringify({ is_read: true }) }); fetchAdminNotifications(); } }} style={{ padding: "12px 16px", borderBottom: "1px solid #f9f6f2", background: n.is_read ? "white" : "#f0f8f4", cursor: "pointer" }}>
+                    <div key={n.id} onClick={async () => { if (!n.is_read) { await dbFetch(`${DB_URL}/rest/v1/admin_notifications?id=eq.${n.id}`, { method: "PATCH", headers, body: JSON.stringify({ is_read: true }) }); fetchAdminNotifications(); } }} style={{ padding: "12px 16px", borderBottom: "1px solid #f9f6f2", background: n.is_read ? "white" : "#f0f8f4", cursor: "pointer" }}>
                       <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 2 }}>
                         <span style={{ fontSize: 12, fontWeight: 700, color: n.type === "cancel" ? "#e07070" : n.type === "booking_change" ? "#e0a040" : "#5a9e7a" }}>{n.type === "cancel" ? "❌ キャンセル" : n.type === "booking_change" ? "🔄 予約変更" : "✅ 新規予約"}</span>
                         <span style={{ fontSize: 11, color: "#aaa" }}>{new Date(dbTimeIso(n.created_at)).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span>
@@ -5794,8 +5818,8 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                         {!s.is_active && <div style={{ fontSize: 11, background: "#f0ebe4", color: "#aaa", borderRadius: 20, padding: "2px 8px" }}>退職</div>}
                       </div>
                       <div style={{ display: "flex", gap: 8 }}>
-                        <button onClick={async () => { if (idx > 0) { await fetch(`${SUPABASE_URL}/rest/v1/staff_members?id=eq.${s.id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: staffMembers[idx-1].sort_order }) }); await fetch(`${SUPABASE_URL}/rest/v1/staff_members?id=eq.${staffMembers[idx-1].id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: s.sort_order }) }); fetchStaffMembers(); } }} style={{ padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, cursor: "pointer" }}>↑</button>
-                        <button onClick={async () => { if (idx < staffMembers.length - 1) { await fetch(`${SUPABASE_URL}/rest/v1/staff_members?id=eq.${s.id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: staffMembers[idx+1].sort_order }) }); await fetch(`${SUPABASE_URL}/rest/v1/staff_members?id=eq.${staffMembers[idx+1].id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: s.sort_order }) }); fetchStaffMembers(); } }} style={{ padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, cursor: "pointer" }}>↓</button>
+                        <button onClick={async () => { if (idx > 0) { await dbFetch(`${DB_URL}/rest/v1/staff_members?id=eq.${s.id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: staffMembers[idx-1].sort_order }) }); await dbFetch(`${DB_URL}/rest/v1/staff_members?id=eq.${staffMembers[idx-1].id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: s.sort_order }) }); fetchStaffMembers(); } }} style={{ padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, cursor: "pointer" }}>↑</button>
+                        <button onClick={async () => { if (idx < staffMembers.length - 1) { await dbFetch(`${DB_URL}/rest/v1/staff_members?id=eq.${s.id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: staffMembers[idx+1].sort_order }) }); await dbFetch(`${DB_URL}/rest/v1/staff_members?id=eq.${staffMembers[idx+1].id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: s.sort_order }) }); fetchStaffMembers(); } }} style={{ padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, cursor: "pointer" }}>↓</button>
                         <button onClick={() => setEditingStaff(s)} style={{ padding: "6px 14px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 12, cursor: "pointer" }}>編集</button>
                         <button onClick={() => deleteStaff(s.id)} style={{ padding: "6px 14px", borderRadius: 8, border: "2px solid #ffcccc", background: "white", color: "#e07070", fontSize: 12, cursor: "pointer" }}>削除</button>
                       </div>
@@ -5866,8 +5890,8 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                                 <div style={{ fontSize: 12, color: "#888" }}>{c.duration} / {c.price ? "¥" + c.price.toLocaleString() : ""}</div>
                               </div>
                               <div style={{ display: "flex", gap: 8 }}>
-                                <button onClick={async () => { if (globalIdx > 0) { await fetch(SUPABASE_URL + "/rest/v1/course_menus?id=eq." + c.id, { method: "PATCH", headers, body: JSON.stringify({ sort_order: courseMenus[globalIdx-1].sort_order }) }); await fetch(SUPABASE_URL + "/rest/v1/course_menus?id=eq." + courseMenus[globalIdx-1].id, { method: "PATCH", headers, body: JSON.stringify({ sort_order: c.sort_order }) }); fetchCourseMenus(); } }} style={{ padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, cursor: "pointer" }}>↑</button>
-                                <button onClick={async () => { if (globalIdx < courseMenus.length - 1) { await fetch(SUPABASE_URL + "/rest/v1/course_menus?id=eq." + c.id, { method: "PATCH", headers, body: JSON.stringify({ sort_order: courseMenus[globalIdx+1].sort_order }) }); await fetch(SUPABASE_URL + "/rest/v1/course_menus?id=eq." + courseMenus[globalIdx+1].id, { method: "PATCH", headers, body: JSON.stringify({ sort_order: c.sort_order }) }); fetchCourseMenus(); } }} style={{ padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, cursor: "pointer" }}>↓</button>
+                                <button onClick={async () => { if (globalIdx > 0) { await dbFetch(DB_URL + "/rest/v1/course_menus?id=eq." + c.id, { method: "PATCH", headers, body: JSON.stringify({ sort_order: courseMenus[globalIdx-1].sort_order }) }); await dbFetch(DB_URL + "/rest/v1/course_menus?id=eq." + courseMenus[globalIdx-1].id, { method: "PATCH", headers, body: JSON.stringify({ sort_order: c.sort_order }) }); fetchCourseMenus(); } }} style={{ padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, cursor: "pointer" }}>↑</button>
+                                <button onClick={async () => { if (globalIdx < courseMenus.length - 1) { await dbFetch(DB_URL + "/rest/v1/course_menus?id=eq." + c.id, { method: "PATCH", headers, body: JSON.stringify({ sort_order: courseMenus[globalIdx+1].sort_order }) }); await dbFetch(DB_URL + "/rest/v1/course_menus?id=eq." + courseMenus[globalIdx+1].id, { method: "PATCH", headers, body: JSON.stringify({ sort_order: c.sort_order }) }); fetchCourseMenus(); } }} style={{ padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, cursor: "pointer" }}>↓</button>
                                 <button onClick={() => setEditingCourse(c)} style={{ padding: "6px 14px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 12, cursor: "pointer" }}>編集</button>
                                 <button onClick={() => deleteCourse(c.id)} style={{ padding: "6px 14px", borderRadius: 8, border: "2px solid #ffcccc", background: "white", color: "#e07070", fontSize: 12, cursor: "pointer" }}>削除</button>
                               </div>
@@ -5896,8 +5920,8 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                         <div style={{ fontSize: 12, color: "#888" }}>{p.category} / ¥{p.price?.toLocaleString()}</div>
                       </div>
                       <div style={{ display: "flex", gap: 8 }}>
-                        <button onClick={async () => { if (idx > 0) { await fetch(`${SUPABASE_URL}/rest/v1/products?id=eq.${p.id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: products[idx-1].sort_order }) }); await fetch(`${SUPABASE_URL}/rest/v1/products?id=eq.${products[idx-1].id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: p.sort_order }) }); fetchProducts(); } }} style={{ padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, cursor: "pointer" }}>↑</button>
-                        <button onClick={async () => { if (idx < products.length - 1) { await fetch(`${SUPABASE_URL}/rest/v1/products?id=eq.${p.id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: products[idx+1].sort_order }) }); await fetch(`${SUPABASE_URL}/rest/v1/products?id=eq.${products[idx+1].id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: p.sort_order }) }); fetchProducts(); } }} style={{ padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, cursor: "pointer" }}>↓</button>
+                        <button onClick={async () => { if (idx > 0) { await dbFetch(`${DB_URL}/rest/v1/products?id=eq.${p.id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: products[idx-1].sort_order }) }); await dbFetch(`${DB_URL}/rest/v1/products?id=eq.${products[idx-1].id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: p.sort_order }) }); fetchProducts(); } }} style={{ padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, cursor: "pointer" }}>↑</button>
+                        <button onClick={async () => { if (idx < products.length - 1) { await dbFetch(`${DB_URL}/rest/v1/products?id=eq.${p.id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: products[idx+1].sort_order }) }); await dbFetch(`${DB_URL}/rest/v1/products?id=eq.${products[idx+1].id}`, { method: "PATCH", headers, body: JSON.stringify({ sort_order: p.sort_order }) }); fetchProducts(); } }} style={{ padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, cursor: "pointer" }}>↓</button>
                         <button onClick={() => setEditingProduct(p)} style={{ padding: "6px 14px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 12, cursor: "pointer" }}>編集</button>
                         <button onClick={() => deleteProduct(p.id)} style={{ padding: "6px 14px", borderRadius: 8, border: "2px solid #ffcccc", background: "white", color: "#e07070", fontSize: 12, cursor: "pointer" }}>削除</button>
                       </div>
@@ -5976,7 +6000,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                       </div>
                       <div style={{ display: "flex", gap: 8 }}>
                         <button onClick={() => setEditingTicketTemplate(t)} style={{ padding: "6px 14px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 12, cursor: "pointer" }}>編集</button>
-                        <button onClick={async () => { await fetch(`${SUPABASE_URL}/rest/v1/gift_ticket_templates?id=eq.${t.id}`, { method: "DELETE", headers }); fetchGiftTicketTemplates(); }} style={{ padding: "6px 14px", borderRadius: 8, border: "2px solid #ffcccc", background: "white", color: "#e07070", fontSize: 12, cursor: "pointer" }}>削除</button>
+                        <button onClick={async () => { await dbFetch(`${DB_URL}/rest/v1/gift_ticket_templates?id=eq.${t.id}`, { method: "DELETE", headers }); fetchGiftTicketTemplates(); }} style={{ padding: "6px 14px", borderRadius: 8, border: "2px solid #ffcccc", background: "white", color: "#e07070", fontSize: 12, cursor: "pointer" }}>削除</button>
                       </div>
                     </div>
                   ))}
@@ -6036,11 +6060,11 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                             const r = importData[i];
                             // 電話番号で重複チェック（電話番号がある場合のみ）
                             if (r.tel && r.tel.length > 5) {
-                              const check = await fetch(`${SUPABASE_URL}/rest/v1/customers?tel=eq.${r.tel}&select=id`, { headers });
+                              const check = await dbFetch(`${DB_URL}/rest/v1/customers?tel=eq.${r.tel}&select=id`, { headers });
                               const exists = await check.json();
                               if (exists && exists.length > 0) { skip++; setImportProgress((i + 1) / importData.length * 100); continue; }
                             }
-                            await fetch(`${SUPABASE_URL}/rest/v1/customers`, {
+                            await dbFetch(`${DB_URL}/rest/v1/customers`, {
                               method: "POST", headers,
                               body: JSON.stringify({ name: r.name, kana: r.kana, tel: r.tel, email: r.email, first_visit: r.first_visit || null, customer_number: r.customer_number, ...(r.email ? { notification_method: "email" } : {}) }),
                             });

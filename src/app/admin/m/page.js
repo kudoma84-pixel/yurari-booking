@@ -4,6 +4,7 @@
 "use client";
 import React, { useState, useEffect, useCallback } from "react";
 import { dbTimeIso, toJstDate } from "../../_lib/db-time";
+import { DB_URL, dbFetch, setAdminDbHooks } from "../_lib/db";
 
 // ── 店舗・ログイン ──────────────────────────────
 // パスワードはここに書かない（配信ファイルに入るため）。照合は /api/admin/login でサーバー側が行う。
@@ -62,18 +63,13 @@ const yen = (n) => `¥${Math.round(Number(n) || 0).toLocaleString("ja-JP")}`;
 // 全角数字も半角にそろえてから数字だけにする
 const telDigits = (s) => String(s ?? "").replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0)).replace(/[^0-9]/g, "");
 
-// ── データ取得（Supabase 公開キーでの直接読み取り） ──────────────────────────────
+// ── データ取得（ログインを確かめる中継API経由の読み取り） ──────────────────────────────
 // この画面のDBアクセスはすべてここに集める。読み取り（GET）だけで、書き込みはしない。
-// 今後サーバー経由に移すときは、この db の中身だけを差し替えればよい。
 const db = (() => {
-  const SUPABASE_URL = "https://pbjekdzmvjqhqbbrzbfk.supabase.co";
-  const SUPABASE_KEY = "sb_publishable_I_98PawL-eNS__SZa0DlPA_80VwFUZc";
-  const headers = { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` };
-
   // 1回分の取得。失敗したら null（呼び出し側は「読み込めませんでした」を出す。少ない数字を見せない）
   const getRows = async (path) => {
     try {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, { headers, cache: "no-store" });
+      const res = await dbFetch(`${DB_URL}/rest/v1/${path}`, { cache: "no-store" });
       if (!res.ok) return null;
       const data = await res.json();
       return Array.isArray(data) ? data : null;
@@ -91,8 +87,8 @@ const db = (() => {
     let total = null;
     try {
       for (let offset = 0; offset <= 50000; offset += STEP) {
-        const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
-          headers: { ...headers, Prefer: "count=exact", "Range-Unit": "items", Range: `${offset}-${offset + STEP - 1}` },
+        const res = await dbFetch(`${DB_URL}/rest/v1/${path}&offset=${offset}&limit=${STEP}`, {
+          headers: { Prefer: "count=exact" },
           cache: "no-store",
         });
         if (!res.ok) return null;
@@ -527,6 +523,8 @@ export default function AdminMobilePage() {
   const [tab, setTab] = useState("bookings");
 
   useEffect(() => { setStore(readLogin()); }, []);
+  // サーバー側のログインが切れていたら、ログイン画面へ戻す
+  useEffect(() => { setAdminDbHooks({ renew: null, onExpired: () => { clearLogin(); setStore(null); } }); }, []);
   // 開いたまま12時間を過ぎたらログイン画面へ戻す
   useEffect(() => {
     if (!store) return;
