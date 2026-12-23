@@ -3,6 +3,13 @@
 -- ・営業時間外に、1行ずつ選んで実行する。困っている画面に関わる行だけを実行すればよい。閉じていない表に実行しても何も起きない。
 -- ・対になるファイル：2026-12-close-tables-1-close.sql（閉じる）
 
+-- ■ 1日目の最初：使っていない空の表（画面にもサーバーにも使っている所はない）
+select ops_private.reopen_table('coupons');
+select ops_private.reopen_table('coupon_tickets');
+select ops_private.reopen_table('messages');
+select ops_private.reopen_table('reminders');
+select ops_private.reopen_table('tickets');
+
 -- ■ 1日目：LINEのやり取り
 select ops_private.reopen_table('line_messages');
 

@@ -4,6 +4,14 @@
 -- ・対になるファイル：2026-12-close-tables-2-reopen.sql（戻す）
 -- ・始める前に：DBのバックアップを取り、両院の管理画面をすべて再読み込みしておくこと。
 
+-- ■ 1日目の最初：使っていない空の表（画面にもサーバーにも使っている所はない）
+--    確認：管理画面とお客様の予約画面が今までどおり開くこと
+select ops_private.close_table('coupons');
+select ops_private.close_table('coupon_tickets');
+select ops_private.close_table('messages');
+select ops_private.close_table('reminders');
+select ops_private.close_table('tickets');
+
 -- ■ 1日目：LINEのやり取り
 --    確認：管理画面のトーク（受信・返信・既読）
 select ops_private.close_table('line_messages');
