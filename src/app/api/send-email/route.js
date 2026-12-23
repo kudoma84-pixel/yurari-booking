@@ -1,6 +1,13 @@
 import { isKnownCustomerEmail, sendEmail } from "../_lib/server";
+import { adminStoreFromRequest } from "../_lib/admin-auth";
 
+// 管理画面からのメール送信（予約の通知・個別／一斉通知）。/api/send-line と同じく、管理画面にログインしている場合だけ受け付ける。
+// お客様の予約確定・変更のメールはここを使わず、/api/booking-create が宛先も本文もサーバーで決めて送る。
 export async function POST(request) {
+  if (!adminStoreFromRequest(request)) {
+    return Response.json({ success: false, error: "管理画面にログインし直してください", code: "admin_login_required" }, { status: 401 });
+  }
+
   let payload;
   try {
     payload = await request.json();
@@ -14,7 +21,6 @@ export async function POST(request) {
   }
 
   // 宛先を登録済み顧客のメールアドレスに限定する。
-  // これがないと、誰でもこのAPIを叩いて当院名義で任意の宛先にメールを送れてしまう。
   const recipients = Array.isArray(to) ? to : [to];
   for (const addr of recipients) {
     if (!(await isKnownCustomerEmail(addr))) {

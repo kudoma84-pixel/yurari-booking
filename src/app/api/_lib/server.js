@@ -103,6 +103,32 @@ export async function isKnownLineUser(lineUserId) {
   return inThread.length > 0;
 }
 
+// ── LINE送信（Messaging API のプッシュ） ─────────────────────
+// 送れたら { ok: true, data }、送れなければ { ok: false, status }（例外は投げない）。
+// 宛先と本文は、必ずサーバー側で決めたもの（または管理者のAPIで受け取ったもの）を渡すこと。
+export async function pushLine(to, messages, label = "line") {
+  try {
+    const res = await fetch("https://api.line.me/v2/bot/message/push", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + process.env.LINE_CHANNEL_ACCESS_TOKEN,
+      },
+      body: JSON.stringify({ to, messages }),
+      signal: AbortSignal.timeout(5000), // LINE側が応答しないとき、予約完了の画面を待たせ続けない
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      console.error(`[${label}] LINE APIエラー`, res.status, data);
+      return { ok: false, status: 502 };
+    }
+    return { ok: true, data };
+  } catch (e) {
+    console.error(`[${label}] LINE送信失敗`, e.message);
+    return { ok: false, status: 500 };
+  }
+}
+
 // ── 日付（日本時間） ────────────────────────────────
 // UTC基準だと JST 0:00〜8:59 が前日になるため、必ずこれを使う。
 export function jstDateString(offsetDays = 0) {
