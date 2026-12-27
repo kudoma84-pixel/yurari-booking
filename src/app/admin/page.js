@@ -47,24 +47,31 @@ const DAYS_JP = ["日","月","火","水","木","金","土"];
 const DAYS_FULL = ["日曜","月曜","火曜","水曜","木曜","金曜","土曜"];
 const NOMINEE_STAFFS = ["工藤昌彦", "久保田誠", "工藤浩哉", "工藤都"];
 
-// ===== 院長の新料金（適用開始日以降に初めて来院されたお客様）=====
-// 設定はここだけ。会計画面を開いたときに、次の3つをすべて満たす施術の行を新料金にする（指名料込みの金額）。
-//   (1) 担当が下の担当者  (2) 新規のお客様（適用開始日より前の来院の手がかりが無い。ownerPriceCheckOf）  (3) メニューが下の表にある
-// 1つでも満たさない・判定に失敗したときは、メニューの価格（従来どおり）のまま。
-// ★新料金をやめるときは、適用開始日を未来の日付（例 "2099-01-01"）に書き換えるだけでよい。
-const OWNER_NEW_PRICE_START = "2027-01-01";
+// ===== 院長料金（院長の施術は、指名料込みの金額を自動で当てる）=====
+// 会計画面で、担当が院長の施術の行を次の金額にする。金額はメニュー管理で設定する。
+//   新規のお客様（適用開始日以降に初めて来院。ownerPriceCheckOf）… course_menus.owner_price
+//   それ以外のお客様 … course_menus.owner_price_existing（適用開始日に関係なく、いつの会計でも同じ）
+// 担当が院長でない・使う金額が空のときは、メニューの価格（従来どおり）のまま。
+// 新規かどうかの判定に失敗したときは、指名料が抜けないよう既存のお客様の金額にする。
+// ★新規のお客様の新料金をやめるときは、適用開始日を未来の日付（例 "2099-01-01"）に書き換えるだけでよい（全員が既存のお客様の金額になる）。
+const OWNER_NEW_PRICE_START = "2026-12-28";
 // 担当者は「予約の staff_id がこの id のどれか」かつ「予約の staff_name がこの名前」のときだけ対象。
 // 工藤昌彦は院ごとに id が別（s1：南浦和、s4：戸田）。院を増やしたら id を足す。
 const OWNER_NEW_PRICE_STAFF = { name: "工藤昌彦", ids: ["s1", "s4"] };
-// 対象メニューと新料金。name は course_menus.name と完全一致（全角・半角カッコも区別する）。表に無いメニューは対象外
-const OWNER_NEW_PRICE_MENUS = [
-  { name: "高濃度炭酸整体(2回目以降の方)", price: 10000 },
-  { name: "期間限定キャンペーン（1週短縮）WEB予約不可", price: 10000 },
-  { name: "高濃度炭酸整体（大学生の方）", price: 9000 },
-  { name: "高濃度炭酸整体（高校生の方）", price: 8500 },
-  { name: "高濃度炭酸整体（中学生以下の方）", price: 7000 },
-];
-// 新料金には指名料が含まれるので、この名前のサブメニューを足すときは確認を出す（空白は全角・半角とも無視して比べる）
+// 院長料金の列の値。空・0・数値でないものは null（＝メニューの価格のまま）
+const validOwnerPrice = (v) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null);
+const ownerPriceOf = (course) => validOwnerPrice(course?.owner_price);                  // 新規のお客様
+const ownerPriceExistingOf = (course) => validOwnerPrice(course?.owner_price_existing); // 既存のお客様
+// メニュー編集の「院長料金」2つの欄の入力を保存する値にする。空欄は null。全角数字と「10,000」のような桁区切りは受け付ける。それ以外は ok: false（保存しない）
+const OWNER_PRICE_INPUT_ERROR = "院長料金は数字だけで入力してください（対象外にするときは空欄）";
+const parseOwnerPriceInput = (input) => {
+  const s = String(input ?? "").normalize("NFKC").trim();
+  if (s === "") return { ok: true, value: null };
+  if (!/^(\d+|\d{1,3}(,\d{3})+)$/.test(s)) return { ok: false };
+  const value = Number(s.replace(/,/g, ""));
+  return value <= 2147483647 ? { ok: true, value: value || null } : { ok: false }; // 0 も対象外なので null にする。上限は DB の integer
+};
+// 院長料金には指名料が含まれるので、この名前のサブメニューを足すときは確認を出す（空白は全角・半角とも無視して比べる）
 const OWNER_NOMINATION_FEE_NAME = "院長指名料";
 const isOwnerNominationFee = (name) => String(name || "").replace(/[\s　]/g, "") === OWNER_NOMINATION_FEE_NAME;
 // 会計の施術の行（メニューが course_menus に見つかったときだけ判定用の項目を持たせる。見つからなければ従来どおり）
@@ -72,10 +79,8 @@ const courseCheckoutItem = (course, booking, extra = {}) => {
   const price = course?.price || 0;
   const item = { type: "course", name: course?.name || booking?.course_name || "", price, quantity: 1, ...extra };
   if (!course?.id) return item;
-  return { ...item, basePrice: price, courseMenuName: course.name, priceStaffId: booking?.staff_id || null, priceStaffName: booking?.staff_name || "" };
+  return { ...item, basePrice: price, ownerPrice: ownerPriceOf(course), ownerPriceExisting: ownerPriceExistingOf(course), priceStaffId: booking?.staff_id || null, priceStaffName: booking?.staff_name || "" };
 };
-// 新料金の判定。3条件をすべて満たせば新料金の金額、1つでも満たさなければ null（＝メニューの価格のまま）。
-// check は会計画面を開いたときに1回だけ取った「新規のお客様か」の判定（ownerPriceCheckOf の結果）。取れていない・失敗したときは null を返す。
 // 「新規のお客様か」の判定。customer は customers の1行に、適用開始日より前の完了予約（bookings）と会計（payments）を埋め込んだもの。
 // 次の3つのどれか1つでも当てはまれば既存のお客様（従来どおり）。データの形がおかしいときも既存扱いにする。
 //   (1) 適用開始日より前の完了予約がある
@@ -92,20 +97,20 @@ const ownerPriceCheckOf = (customer) => {
   if (!registered || registered < OWNER_NEW_PRICE_START) reasons.push("registered_before");
   return { status: "ok", isExistingCustomer: reasons.length > 0, reasons };
 };
-const ownerNewPriceFor = (item, check, salesDate) => {
-  if (!item || item.type !== "course" || typeof item.basePrice !== "number") return null;
-  if (!check || check.status !== "ok") return null;
-  // (1) 担当（id と名前の両方が一致したときだけ）
-  if (!OWNER_NEW_PRICE_STAFF.ids.includes(item.priceStaffId) || item.priceStaffName !== OWNER_NEW_PRICE_STAFF.name) return null;
-  // (3) メニュー（名前の完全一致）
-  const menu = OWNER_NEW_PRICE_MENUS.find(m => m.name === item.courseMenuName);
-  if (!menu) return null;
-  // (2) 新規のお客様か：適用開始日より前の来院の手がかり（完了予約・会計・顧客番号・登録日）が1つも無いこと。
-  //     判定は loadOwnerPriceCheck で済ませ、ここでは結果だけを見る。手がかりがあれば従来どおり
-  if (check.isExistingCustomer !== false) return null;
-  //     この会計の売上計上日も適用開始日以降であること（会計日を過去にさかのぼって付けた場合は従来どおり）
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(salesDate || "") || salesDate < OWNER_NEW_PRICE_START) return null;
-  return menu.price;
+// 担当が院長の施術の行か（id と名前の両方が一致したときだけ。メニューが見つからなかった行は対象外）
+const isOwnerCourseItem = (item) =>
+  !!item && item.type === "course" && typeof item.basePrice === "number"
+  && OWNER_NEW_PRICE_STAFF.ids.includes(item.priceStaffId) && item.priceStaffName === OWNER_NEW_PRICE_STAFF.name;
+// 院長料金の判定。当てる金額と区分（"new"：新規のお客様、"existing"：それ以外）を返す。当てないときは null（＝メニューの価格のまま）。
+// check は会計画面を開いたときに1回だけ取った「新規のお客様か」の判定（ownerPriceCheckOf の結果）。
+// 取得中・失敗・お客様の情報なしのときは、新規と確かめられないので既存のお客様として扱う。
+const ownerPriceFor = (item, check, salesDate) => {
+  if (!isOwnerCourseItem(item)) return null;
+  // 新規の金額は、この会計の売上計上日も適用開始日以降のときだけ（会計日を過去にさかのぼって付けた場合は既存の金額）
+  const isNew = check?.status === "ok" && check.isExistingCustomer === false
+    && /^\d{4}-\d{2}-\d{2}$/.test(salesDate || "") && salesDate >= OWNER_NEW_PRICE_START;
+  const price = isNew ? item.ownerPrice : item.ownerPriceExisting;
+  return price ? { price, kind: isNew ? "new" : "existing" } : null;
 };
 
 // 日本時間の「今日」をYYYY-MM-DDで返す。
@@ -3367,9 +3372,17 @@ const handleAdminQrInput = async (value) => {
 
   const saveCourse = async () => {
     if (!editingCourse?.name) return;
+    const ownerPrice = parseOwnerPriceInput(editingCourse.owner_price);
+    const ownerPriceExisting = parseOwnerPriceInput(editingCourse.owner_price_existing);
+    if (!ownerPrice.ok || !ownerPriceExisting.ok) { alert(OWNER_PRICE_INPUT_ERROR); return; }
+    let res;
     if (editingCourse.id) {
-      await dbFetch(`${DB_URL}/rest/v1/course_menus?id=eq.${editingCourse.id}`, { method: "PATCH", headers, body: JSON.stringify({ name: editingCourse.name, duration: editingCourse.duration, price: parseInt(editingCourse.price), description: editingCourse.description, is_active: editingCourse.is_active, is_first_only: editingCourse.is_first_only, category: editingCourse.category || "整体" }) });    } else {
-      await dbFetch(`${DB_URL}/rest/v1/course_menus`, { method: "POST", headers, body: JSON.stringify({ name: editingCourse.name, duration: editingCourse.duration, price: parseInt(editingCourse.price), description: editingCourse.description, is_active: true, is_first_only: editingCourse.is_first_only || false, sort_order: courseMenus.length + 1, category: editingCourse.category || "整体" }) });    }
+      res = await dbFetch(`${DB_URL}/rest/v1/course_menus?id=eq.${editingCourse.id}`, { method: "PATCH", headers, body: JSON.stringify({ name: editingCourse.name, duration: editingCourse.duration, price: parseInt(editingCourse.price), owner_price: ownerPrice.value, owner_price_existing: ownerPriceExisting.value, description: editingCourse.description, is_active: editingCourse.is_active, is_first_only: editingCourse.is_first_only, category: editingCourse.category || "整体" }) });
+    } else {
+      res = await dbFetch(`${DB_URL}/rest/v1/course_menus`, { method: "POST", headers, body: JSON.stringify({ name: editingCourse.name, duration: editingCourse.duration, price: parseInt(editingCourse.price), owner_price: ownerPrice.value, owner_price_existing: ownerPriceExisting.value, description: editingCourse.description, is_active: true, is_first_only: editingCourse.is_first_only || false, sort_order: courseMenus.length + 1, category: editingCourse.category || "整体" }) });
+    }
+    // 院長料金が入らないまま「保存できた」ように見えないよう、失敗したら画面を閉じずに知らせる
+    if (!res.ok) { alert(`メニューを保存できませんでした (${res.status})\n${await res.text()}`); return; }
     await fetchCourseMenus();
     setEditingCourse(null);
   };
@@ -3435,7 +3448,7 @@ const handleAdminQrInput = async (value) => {
 
   // 院長の新料金：「新規のお客様か」の判定に要る情報を、会計画面を開くときに1回のリクエストでまとめて取る。
   // 登録日は画面が持っている顧客情報に入っていないので、ここで顧客の行から取る。
-  // 失敗したら status "error" にし、新料金は付けない（メニューの価格のまま）。
+  // 失敗したら status "error" にし、既存のお客様の金額にする（ownerPriceFor）。
   const loadOwnerPriceCheck = async (booking) => {
     const req = ++ownerPriceReqRef.current;
     if (!booking?.customer_id) { setOwnerPriceCheck(null); return; }
@@ -3458,27 +3471,27 @@ const handleAdminQrInput = async (value) => {
       result = ownerPriceCheckOf(data[0]);
       if (result.status !== "ok") throw new Error("顧客の情報の形が想定と違います");
     } catch (e) {
-      console.error("[会計] 院長の新料金の判定に必要な情報を取得できませんでした（メニューの価格のまま）", e);
+      console.error("[会計] 院長の新料金の判定に必要な情報を取得できませんでした（既存のお客様の金額にします）", e);
       result = { status: "error" };
     }
     if (req !== ownerPriceReqRef.current) return; // 別の会計を開き直した
     setOwnerPriceCheck({ ...base, ...result });
   };
 
-  // 施術の行の金額を、院長の新料金の判定に合わせる（初回来院日が取れたとき・売上計上日を変えたとき・行が増えたとき）。
-  // 判定できない・当たらない行はメニューの価格（basePrice）に戻す。金額が変わらなければ何もしない
+  // 施術の行の金額を、院長料金の判定に合わせる（初回来院日が取れたとき・売上計上日を変えたとき・行が増えたとき）。
+  // 当たらない行はメニューの価格（basePrice）に戻す。金額が変わらなければ何もしない
   useEffect(() => {
     const check = ownerPriceCheck && checkoutBooking && ownerPriceCheck.bookingId === checkoutBooking.id && ownerPriceCheck.customerId === checkoutBooking.customer_id ? ownerPriceCheck : null;
     setCheckoutItems(prev => {
       let changed = false;
       const next = prev.map(item => {
         if (item.type !== "course" || typeof item.basePrice !== "number") return item;
-        const newPrice = ownerNewPriceFor(item, check, checkoutSalesDate);
-        const applied = newPrice !== null;
-        const price = applied ? newPrice : item.basePrice;
-        if (item.price === price && !!item.ownerNewPrice === applied) return item;
+        const applied = ownerPriceFor(item, check, checkoutSalesDate);
+        const price = applied ? applied.price : item.basePrice;
+        const kind = applied ? applied.kind : null;
+        if (item.price === price && (item.ownerPriceKind || null) === kind) return item;
         changed = true;
-        return { ...item, price, ownerNewPrice: applied };
+        return { ...item, price, ownerPriceKind: kind };
       });
       return changed ? next : prev;
     });
@@ -3519,7 +3532,7 @@ const handleAdminQrInput = async (value) => {
         }
       });
     } else {
-      // 金額は一旦メニューの価格。院長の新料金に当たれば、初回来院日が取れたあとに下の useEffect で切り替える
+      // 金額は一旦メニューの価格。担当が院長なら上の useEffect で院長料金に切り替える
       setCheckoutItems([courseCheckoutItem(course, booking)]);
     }
     if (booking.connected_booking_id && booking.status !== "completed") {
@@ -3543,9 +3556,9 @@ const handleAdminQrInput = async (value) => {
   };
 
   const addSubMenu = (subMenu) => {
-    // 院長の新料金の行には指名料が含まれている。自動では消さず、足そうとしたときに気づけるようにする
-    if (isOwnerNominationFee(subMenu.name) && checkoutItems.some(i => i.ownerNewPrice)) {
-      if (!window.confirm("このお客様は新料金のため、指名料は含まれています。\nそれでも追加しますか？")) return;
+    // 院長料金の行には指名料が含まれている（新規・既存とも）。自動では消さず、足そうとしたときに気づけるようにする
+    if (isOwnerNominationFee(subMenu.name) && checkoutItems.some(i => i.ownerPriceKind)) {
+      if (!window.confirm("院長の施術の金額に、指名料は含まれています。\nそれでも追加しますか？")) return;
     }
     const itemId = "sub_" + subMenu.id;
     const existing = checkoutItems.find(i => i.id === itemId);
@@ -5235,7 +5248,7 @@ const handleAdminQrInput = async (value) => {
 
       {editingCourse !== null && (
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onClick={() => setEditingCourse(null)}>
-          <div style={{ background: "white", borderRadius: 20, padding: 32, width: "100%", maxWidth: 400, boxShadow: "0 8px 40px rgba(0,0,0,0.2)" }} onClick={e => e.stopPropagation()}>
+          <div style={{ background: "white", borderRadius: 20, padding: 32, width: "100%", maxWidth: 400, maxHeight: "calc(100vh - 32px)", overflowY: "auto", boxSizing: "border-box", boxShadow: "0 8px 40px rgba(0,0,0,0.2)" }} onClick={e => e.stopPropagation()}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 24 }}>
               <div style={{ fontSize: 18, fontWeight: 700, color: "#3a5a3a" }}>{editingCourse.id ? "コース編集" : "コース追加"}</div>
               <button onClick={() => setEditingCourse(null)} style={{ border: "none", background: "none", fontSize: 24, cursor: "pointer", color: "#aaa" }}>×</button>
@@ -5245,11 +5258,16 @@ const handleAdminQrInput = async (value) => {
                 { label: "コース名", key: "name", placeholder: "全身調整コース", required: true },
                 { label: "時間", key: "duration", placeholder: "60分" },
                 { label: "料金（円）", key: "price", placeholder: "6600", type: "number" },
+                // type="number" だと数字以外を入れたときに空欄と見分けられず、NULL で保存されてしまうので文字の欄にする
+                { label: "院長料金（円）", key: "owner_price", placeholder: "空欄なら対象外", inputMode: "numeric", help: "2027年1月以降に初めて来院された方を院長が施術する場合の金額。空欄なら従来どおりの価格になります", error: parseOwnerPriceInput(editingCourse.owner_price).ok ? "" : OWNER_PRICE_INPUT_ERROR },
+                { label: "院長料金・既存のお客様（円）", key: "owner_price_existing", placeholder: "空欄なら対象外", inputMode: "numeric", help: "院長が施術する場合の金額（指名料込み）。空欄なら従来どおりの価格になります", error: parseOwnerPriceInput(editingCourse.owner_price_existing).ok ? "" : OWNER_PRICE_INPUT_ERROR },
                 { label: "説明", key: "description", placeholder: "コースの説明" },
               ].map(f => (
                 <div key={f.key}>
                   <label style={{ fontSize: 12, fontWeight: 700, color: "#5a9e7a", display: "block", marginBottom: 6 }}>{f.label}{f.required && <span style={{ color: "#e07070" }}> *</span>}</label>
-                  <input type={f.type || "text"} value={editingCourse[f.key] || ""} onChange={e => setEditingCourse({ ...editingCourse, [f.key]: e.target.value })} placeholder={f.placeholder} style={{ width: "100%", padding: "10px 16px", borderRadius: 10, border: "2px solid #e8ddd0", fontSize: 14, boxSizing: "border-box" }} />
+                  <input type={f.type || "text"} inputMode={f.inputMode} value={editingCourse[f.key] || ""} onChange={e => setEditingCourse({ ...editingCourse, [f.key]: e.target.value })} placeholder={f.placeholder} style={{ width: "100%", padding: "10px 16px", borderRadius: 10, border: `2px solid ${f.error ? "#e07070" : "#e8ddd0"}`, fontSize: 14, boxSizing: "border-box" }} />
+                  {f.error && <div style={{ fontSize: 12, color: "#e07070", marginTop: 4 }}>{f.error}</div>}
+                  {f.help && <div style={{ fontSize: 11, color: "#888", marginTop: 4, lineHeight: 1.6 }}>{f.help}</div>}
                 </div>
               ))}
                 <div>
@@ -5880,14 +5898,22 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                         {filtered.map((c, idx) => {
                           const globalIdx = courseMenus.findIndex(x => x.id === c.id);
                           return (
-                            <div key={c.id} style={{ background: "white", borderRadius: 14, padding: "16px 20px", boxShadow: "0 2px 8px rgba(0,0,0,0.06)", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                              <div style={{ flex: 1 }}>
+                            <div key={c.id} style={{ background: "white", borderRadius: 14, padding: "16px 20px", boxShadow: "0 2px 8px rgba(0,0,0,0.06)", display: "flex", flexWrap: "wrap", rowGap: 8, alignItems: "center", justifyContent: "space-between" }}>
+                              <div style={{ flex: "1 1 200px" }}>
                                 <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
                                   <div style={{ fontSize: 14, fontWeight: 700, color: c.is_active ? "#3a5a3a" : "#aaa" }}>{c.name}</div>
                                   {c.is_first_only && <div style={{ fontSize: 10, background: "#ff8c69", color: "white", borderRadius: 10, padding: "2px 8px" }}>初回限定</div>}
                                   {!c.is_active && <div style={{ fontSize: 10, background: "#f0ebe4", color: "#aaa", borderRadius: 10, padding: "2px 8px" }}>非公開</div>}
                                 </div>
                                 <div style={{ fontSize: 12, color: "#888" }}>{c.duration} / {c.price ? "¥" + c.price.toLocaleString() : ""}</div>
+                              </div>
+                              <div style={{ display: "flex", gap: 12, marginRight: 12, flexShrink: 0 }}>
+                                {[["院長料金", ownerPriceOf(c)], ["院長・既存", ownerPriceExistingOf(c)]].map(([label, v]) => (
+                                  <div key={label} style={{ width: 60, textAlign: "right" }}>
+                                    <div style={{ fontSize: 10, color: "#aaa" }}>{label}</div>
+                                    <div style={{ fontSize: 13, fontWeight: 700, color: v ? "#3a5a3a" : "#aaa" }}>{v ? "¥" + v.toLocaleString() : "—"}</div>
+                                  </div>
+                                ))}
                               </div>
                               <div style={{ display: "flex", gap: 8 }}>
                                 <button onClick={async () => { if (globalIdx > 0) { await dbFetch(DB_URL + "/rest/v1/course_menus?id=eq." + c.id, { method: "PATCH", headers, body: JSON.stringify({ sort_order: courseMenus[globalIdx-1].sort_order }) }); await dbFetch(DB_URL + "/rest/v1/course_menus?id=eq." + courseMenus[globalIdx-1].id, { method: "PATCH", headers, body: JSON.stringify({ sort_order: c.sort_order }) }); fetchCourseMenus(); } }} style={{ padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, cursor: "pointer" }}>↑</button>
@@ -6275,7 +6301,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                             setIncludeConnectedBooking(newVal);
                             if (newVal) {
                               const connCourse = courseMenus.find(c => c.id === connectedBooking.course_id) || { name: connectedBooking.course_name, price: 0 };
-                              // 連続予約の行も、その予約の担当で院長の新料金を判定する（初回来院日は同じお客様なので取り直さない）
+                              // 連続予約の行も、その予約の担当で院長料金を判定する（初回来院日は同じお客様なので取り直さない）
                               setCheckoutItems(prev => prev.find(i => i.connectedBookingId === connectedBooking.id) ? prev : [...prev, courseCheckoutItem(connCourse, connectedBooking, { connectedBookingId: connectedBooking.id })]);
                             } else {
                               setCheckoutItems(prev => prev.filter(i => i.connectedBookingId !== connectedBooking.id));
@@ -6287,18 +6313,19 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                       </div>
                     )}
                     {(() => {
-                      // 院長の新料金の表示（消せない控えめな帯）。当たっていれば適用中、担当とメニューは当たるのに判定できていなければその旨
+                      // 院長料金の表示（消せない控えめな帯）。新規・既存のどちらの金額を当てたか、新規かどうかを確認できなかったかを出す
                       const [sy, sm] = OWNER_NEW_PRICE_START.split("-").map(Number);
-                      if (checkoutItems.some(i => i.ownerNewPrice)) {
-                        return <div style={{ marginBottom: 12, padding: "8px 12px", borderRadius: 10, background: "#eef6f0", border: "1px solid #cfe5d6", fontSize: 12, color: "#3a6a4a" }}>新料金（{sy}年{sm}月以降の新規のお客様）を適用しています</div>;
-                      }
-                      const candidate = checkoutItems.some(i => i.type === "course" && typeof i.basePrice === "number" && OWNER_NEW_PRICE_STAFF.ids.includes(i.priceStaffId) && i.priceStaffName === OWNER_NEW_PRICE_STAFF.name && OWNER_NEW_PRICE_MENUS.some(m => m.name === i.courseMenuName));
+                      const candidate = checkoutItems.some(i => isOwnerCourseItem(i) && (i.ownerPrice || i.ownerPriceExisting));
+                      const existingApplied = checkoutItems.some(i => i.ownerPriceKind === "existing");
                       if (candidate && ownerPriceCheck?.status === "loading") {
                         return <div style={{ marginBottom: 12, fontSize: 11, color: "#aaa" }}>料金を確認しています…</div>;
                       }
                       if (candidate && ownerPriceCheck?.status === "error") {
-                        return <div style={{ marginBottom: 12, padding: "8px 12px", borderRadius: 10, background: "#fdf3e7", border: "1px solid #f0d9b5", fontSize: 12, color: "#a06000" }}>新規のお客様かどうかを確認できなかったため、新料金の判定をせずメニューの価格にしています</div>;
+                        return <div style={{ marginBottom: 12, padding: "8px 12px", borderRadius: 10, background: "#fdf3e7", border: "1px solid #f0d9b5", fontSize: 12, color: "#a06000" }}>新規のお客様かどうかを確認できなかったため、{existingApplied ? "既存のお客様の院長料金（指名料込み）" : "メニューの価格"}にしています</div>;
                       }
+                      const band = checkoutItems.some(i => i.ownerPriceKind === "new") ? `新料金（${sy}年${sm}月以降の新規のお客様）を適用しています`
+                        : existingApplied ? "院長料金（既存のお客様・指名料込み）を適用しています" : null;
+                      if (band) return <div style={{ marginBottom: 12, padding: "8px 12px", borderRadius: 10, background: "#eef6f0", border: "1px solid #cfe5d6", fontSize: 12, color: "#3a6a4a" }}>{band}</div>;
                       return null;
                     })()}
                     <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 16 }}>

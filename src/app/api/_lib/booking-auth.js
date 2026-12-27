@@ -124,6 +124,7 @@ export async function customerByLineUserId(headers, lineUserId) {
 // 予約フォームの入力欄に戻す顧客情報（本人確認ができた場合のみ返すこと）
 const FORM_CUSTOMER_FIELDS = [
   "id", "name", "kana", "tel", "email", "address", "zipcode", "birthday", "notification_method", "line_user_id",
+  "created_at", // 院長料金を既存・新規のどちらで表示するかの判定に使う
 ];
 
 export function pickFormCustomer(row) {
