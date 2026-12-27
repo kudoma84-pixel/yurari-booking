@@ -40,6 +40,13 @@ const ORANGE = "#e07b39";
 const CREAM = "#fdf8f0";
 const DARK = "#1a1a1a";
 
+// 院長料金（course_menus.owner_price）。空・0・数値でないものは null
+const ownerPriceOf = (c) => (typeof c?.owner_price === "number" && c.owner_price > 0 ? c.owner_price : null);
+// 「院長 ◯円 ／ スタッフ ◯円」と併記するのは、院長料金の入った整体の初回限定メニューだけ（2回目以降・エステは今までどおり）
+const showsOwnerPrice = (c) => c.is_first_only === true && (c.category || "整体") !== "エステ" && ownerPriceOf(c) !== null;
+// 併記の2行目「2回目以降も◯円」の金額は、このメニューの院長料金を使う（名前は course_menus.name と完全一致）
+const REPEAT_MENU_NAME = "高濃度炭酸整体(2回目以降の方)";
+
 function addMinutesToTime(timeStr, minutes) {
   const [h, m] = timeStr.split(":").map(Number);
   const total = h * 60 + m + minutes;
@@ -362,6 +369,7 @@ function AppInner({ entry = "src" }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [courses, setCourses] = useState([]);
+  const repeatOwnerPrice = ownerPriceOf(courses.find(c => c.name === REPEAT_MENU_NAME));
   const [staffList, setStaffList] = useState([]);
   const [existingCustomer, setExistingCustomer] = useState(null);
   // existingCustomer をどう特定したか（予約登録時にサーバーのログへ渡す）
@@ -1826,10 +1834,18 @@ function AppInner({ entry = "src" }) {
                             <div style={{ fontSize: 12, color: "#888" }}>{c.description}</div>
                           </div>
                           <div style={{ textAlign: "right", marginLeft: 12 }}>
-                            <div style={{ fontSize: 18, fontWeight: 700, color: ORANGE }}>{"¥" + (c.price ? c.price.toLocaleString() : "0")}</div>
-                            <div style={{ fontSize: 11, color: "#aaa" }}>{c.duration}</div>
+                            {!showsOwnerPrice(c) && <div style={{ fontSize: 18, fontWeight: 700, color: ORANGE }}>{"¥" + (c.price ? c.price.toLocaleString() : "0")}</div>}
+                            <div style={{ fontSize: 11, color: "#aaa", whiteSpace: showsOwnerPrice(c) ? "nowrap" : undefined }}>{c.duration}</div>
                           </div>
                         </div>
+                        {showsOwnerPrice(c) && (
+                          <div style={{ marginTop: 8 }}>
+                            <div style={{ fontSize: 15, fontWeight: 700, color: ORANGE, lineHeight: 1.5 }}>
+                              <span style={{ whiteSpace: "nowrap" }}>院長 {c.owner_price.toLocaleString()}円</span>{" ／ "}<span style={{ whiteSpace: "nowrap" }}>スタッフ {(c.price || 0).toLocaleString()}円</span>
+                            </div>
+                            {repeatOwnerPrice && <div style={{ fontSize: 11, color: "#888", marginTop: 2, lineHeight: 1.5 }}>※院長をご指名の場合、2回目以降も{repeatOwnerPrice.toLocaleString()}円です</div>}
+                          </div>
+                        )}
                       </div>
                     ))}
                     {courses.filter(c => {
