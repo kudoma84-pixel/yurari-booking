@@ -3844,6 +3844,9 @@ const handleAdminQrInput = async (value) => {
     }
   };
 
+  // 新しい会計は保存済みで、元の会計を消すところだけが残っているときは、画面を変えられないようにする（変えても保存されないため）
+  const revisionLock = checkoutRevision?.newPaymentId ? { inert: "" } : {};
+
   // 修正を確定する前の確認。続けてよければ true
   const confirmRevision = () => {
     if (revisionCancelsSale) {
@@ -3890,19 +3893,29 @@ const handleAdminQrInput = async (value) => {
         alert(still ? "元の会計が見つかりません。別の端末で取り消されたか、修正された可能性があります。\n何も変更していません。一覧を開き直してください。" : "元の会計を確認できませんでした。何も変更していません。\n通信状態を確認して、もう一度お試しください。");
         return;
       }
+      // 前回の作りかけを消せていなければ、先に片づける。片づけられないうちは新しく作らない
+      if (rev.leftoverPaymentId && !(await removePayment(rev.leftoverPaymentId))) {
+        alert("前回の保存で作りかけになった会計を、まだ消せていません。元の会計はそのまま残っています。\n\nこの画面を閉じずに、通信状態を確認して、もう一度「修正を確定する」を押してください。");
+        return;
+      }
+      // id はこちらで決めて送る。保存はできたのに応答だけが途切れたときも、この id で片づけられるようにするため
+      const newId = crypto.randomUUID();
       const created = await ok("payments", { method: "POST", body: JSON.stringify({
-        store_id: old.store_id, customer_id: old.customer_id, booking_id: old.booking_id,
+        id: newId, store_id: old.store_id, customer_id: old.customer_id, booking_id: old.booking_id,
         sales_date: checkoutSalesDate || booking.booking_date || jstToday(), subtotal, discount: checkoutDiscount, discount_reason: discountReason, total,
         payment_method: checkoutPaymentMethods.map(p => p.method).join(","), payment_status: old.payment_status || "paid", notes: checkoutNote,
       }) });
-      paymentId = created?.[0]?.id || null;
+      paymentId = newId;
       const methods = resolvedPaymentMethods.filter(pm => pm.amount > 0).map(pm => ({ payment_id: paymentId, method: pm.method, amount: pm.amount }));
-      const written = !!paymentId
+      const written = created?.[0]?.id === newId
         && !!(await ok("payment_items", { method: "POST", body: JSON.stringify(checkoutItems.map(i => ({ payment_id: paymentId, item_type: i.type, item_name: i.name, price: i.price, quantity: i.quantity }))) }))
         && (methods.length === 0 || !!(await ok("payment_methods", { method: "POST", body: JSON.stringify(methods) })));
       if (!written) {
-        const cleaned = !paymentId || await removePayment(paymentId);
-        alert(`修正を保存できませんでした。元の会計はそのまま残っています。${cleaned ? "" : "\n\n⚠️ 作りかけの会計が残っている可能性があります。会計一覧で、同じ予約が2つ出ていないか確認してください。"}\n\n通信状態を確認して、もう一度お試しください。`);
+        const cleaned = await removePayment(newId);
+        setCheckoutRevision({ ...rev, leftoverPaymentId: cleaned ? null : newId });
+        alert(cleaned
+          ? "修正を保存できませんでした。元の会計はそのまま残っています。\n\n通信状態を確認して、もう一度お試しください。"
+          : "修正を保存できませんでした。元の会計はそのまま残っています。\n\n⚠️ 作りかけの会計が残り、二重に計上されている可能性があります。\nこの画面を閉じずに、通信状態を確認して、もう一度「修正を確定する」を押してください（作りかけを消してから保存し直します）。");
         return;
       }
     }
@@ -6584,16 +6597,20 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
             ) : (
               <div style={{ display: "flex", gap: 24, flexWrap: "wrap" }}>
                 <div style={{ flex: 1, minWidth: 300 }}>
-                  <div style={{ background: "white", borderRadius: 16, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)", marginBottom: 16 }}>
+                  <div {...revisionLock} style={{ background: "white", borderRadius: 16, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)", marginBottom: 16 }}>
                     <div style={{ fontSize: 16, fontWeight: 700, color: "#3a5a3a", marginBottom: 16 }}>{checkoutBooking.customers?.name || "お客様"} 様の会計{checkoutRevision ? "（修正）" : ""}</div>
                     {checkoutRevision && (() => {
                       const before = checkoutRevision.payment.total || 0;
                       return (
                         <div style={{ marginBottom: 16, padding: "12px 14px", borderRadius: 12, background: "#eef4fb", border: "1px solid #c8daf0", fontSize: 12, color: "#35557a", lineHeight: 1.7 }}>
-                          <div style={{ fontWeight: 700 }}>確定するまで、元の会計は変わりません。「戻る」でやめられます。</div>
+                          {checkoutRevision.newPaymentId
+                            ? <div style={{ fontWeight: 700, color: "#c62828" }}>⚠️ 新しい会計は保存しましたが、元の会計がまだ残っています。内容は変えられません。下の「修正を確定する」をもう一度押してください。直したいことがあれば、そのあとでもう一度「修正」を開いてください。</div>
+                            : checkoutRevision.leftoverPaymentId
+                              ? <div style={{ fontWeight: 700, color: "#c62828" }}>⚠️ 保存に失敗し、作りかけの会計が残っている可能性があります。下の「修正を確定する」をもう一度押してください。</div>
+                              : <div style={{ fontWeight: 700 }}>確定するまで、元の会計は変わりません。「戻る」でやめられます。</div>}
                           <div>金券（使用・販売・プレゼント）は、元の会計のまま引き継いでいます。</div>
                           <div style={{ marginTop: 4, fontWeight: 700, color: before === total ? "#35557a" : "#c62828" }}>元の合計 {formatPrice(before)}{before === total ? "" : ` → いまの合計 ${formatPrice(total)}`}</div>
-                          <button onClick={() => revertPayment({ ...checkoutBooking, payment: checkoutRevision.payment, paymentItems: checkoutRevision.items, salesDate: paymentSalesDate(checkoutRevision.payment) })} disabled={isSavingPayment || !!checkoutRevision.newPaymentId}
+                          <button onClick={() => revertPayment({ ...checkoutBooking, payment: checkoutRevision.payment, paymentItems: checkoutRevision.items, salesDate: paymentSalesDate(checkoutRevision.payment) })} disabled={isSavingPayment || !!checkoutRevision.newPaymentId || !!checkoutRevision.leftoverPaymentId}
                             style={{ marginTop: 8, padding: "6px 12px", borderRadius: 8, border: "1px solid #e07070", background: "white", color: "#c05050", fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
                             会計を取り消して、会計前に戻す
                           </button>
@@ -6701,7 +6718,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                       </div>
                     </div>
                   </div>
-                  <div style={{ background: "white", borderRadius: 16, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)", marginBottom: 16 }}>
+                  <div {...revisionLock} style={{ background: "white", borderRadius: 16, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)", marginBottom: 16 }}>
                     <div style={{ fontSize: 14, fontWeight: 700, color: "#3a5a3a", marginBottom: 12 }}>支払い方法</div>
                     {resolvedPaymentMethods.map((pm, idx) => {
                       const isTicket = pm.method === "ticket";
@@ -6792,11 +6809,11 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                     })()}
                   </div>
                   <div style={{ display: "flex", gap: 12 }}>
-                    <button onClick={() => setCheckoutBooking(null)} disabled={isSavingPayment || !!checkoutRevision?.newPaymentId} style={{ flex: 1, padding: "14px", borderRadius: 14, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>戻る</button>
+                    <button onClick={() => setCheckoutBooking(null)} disabled={isSavingPayment || !!checkoutRevision?.newPaymentId || !!checkoutRevision?.leftoverPaymentId} style={{ flex: 1, padding: "14px", borderRadius: 14, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>戻る</button>
                     <button onClick={savePayment} disabled={isSavingPayment} style={{ flex: 2, padding: "14px", borderRadius: 14, border: "none", background: isSavingPayment ? "#aaa" : "linear-gradient(135deg, #5a9e7a, #3a7a5a)", color: "white", fontSize: 15, fontWeight: 700, cursor: isSavingPayment ? "not-allowed" : "pointer" }}>{isSavingPayment ? "処理中..." : checkoutRevision ? "✓ 修正を確定する" : "✓ 会計を確定する"}</button>
                   </div>
                 </div>
-                <div style={{ width: 280, display: "flex", flexDirection: "column", gap: 16 }}>
+                <div {...revisionLock} style={{ width: 280, display: "flex", flexDirection: "column", gap: 16 }}>
                   <div style={{ background: "white", borderRadius: 16, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)" }}>
                     <div style={{ fontSize: 14, fontWeight: 700, color: "#3a5a3a", marginBottom: 12 }}>➕ サブメニューを追加</div>
                     {subMenus.filter(s => s.is_active).length === 0 ? (
