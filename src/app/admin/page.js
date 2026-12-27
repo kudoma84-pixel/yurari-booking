@@ -55,6 +55,7 @@ const NOMINEE_STAFFS = ["工藤昌彦", "久保田誠", "工藤浩哉", "工藤�
 // 新規かどうかの判定に失敗したときは、指名料が抜けないよう既存のお客様の金額にする。
 // ★新規のお客様の新料金をやめるときは、適用開始日を未来の日付（例 "2099-01-01"）に書き換えるだけでよい（全員が既存のお客様の金額になる）。
 const OWNER_NEW_PRICE_START = "2026-12-28";
+const OWNER_NEW_PRICE_START_LABEL = OWNER_NEW_PRICE_START.replace(/^(\d+)-0?(\d+)-0?(\d+)$/, "$1年$2月$3日"); // 画面の説明文用
 // 担当者は「予約の staff_id がこの id のどれか」かつ「予約の staff_name がこの名前」のときだけ対象。
 // 工藤昌彦は院ごとに id が別（s1：南浦和、s4：戸田）。院を増やしたら id を足す。
 const OWNER_NEW_PRICE_STAFF = { name: "工藤昌彦", ids: ["s1", "s4"] };
@@ -5259,7 +5260,7 @@ const handleAdminQrInput = async (value) => {
                 { label: "時間", key: "duration", placeholder: "60分" },
                 { label: "料金（円）", key: "price", placeholder: "6600", type: "number" },
                 // type="number" だと数字以外を入れたときに空欄と見分けられず、NULL で保存されてしまうので文字の欄にする
-                { label: "院長料金（円）", key: "owner_price", placeholder: "空欄なら対象外", inputMode: "numeric", help: "2027年1月以降に初めて来院された方を院長が施術する場合の金額。空欄なら従来どおりの価格になります", error: parseOwnerPriceInput(editingCourse.owner_price).ok ? "" : OWNER_PRICE_INPUT_ERROR },
+                { label: "院長料金（円）", key: "owner_price", placeholder: "空欄なら対象外", inputMode: "numeric", help: `${OWNER_NEW_PRICE_START_LABEL}以降に初めて来院された方を院長が施術する場合の金額。空欄なら従来どおりの価格になります`, error: parseOwnerPriceInput(editingCourse.owner_price).ok ? "" : OWNER_PRICE_INPUT_ERROR },
                 { label: "院長料金・既存のお客様（円）", key: "owner_price_existing", placeholder: "空欄なら対象外", inputMode: "numeric", help: "院長が施術する場合の金額（指名料込み）。空欄なら従来どおりの価格になります", error: parseOwnerPriceInput(editingCourse.owner_price_existing).ok ? "" : OWNER_PRICE_INPUT_ERROR },
                 { label: "説明", key: "description", placeholder: "コースの説明" },
               ].map(f => (
