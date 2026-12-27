@@ -196,6 +196,8 @@ const fetchAllRows = async (url, headers, label = "fetchAllRows") => {
 // 金券の会計は金額ではなく枚数で指定し、金額は引き落とす金券の face_value（1枚の額面）の合計で求める。
 // face_value が分からない金券（未登録の紙の金券・額面の記録がない古いデータ）だけこの既定額面で数える。
 const GIFT_TICKET_DEFAULT_FACE_VALUE = 1000;
+// 値引きがあるのに理由が空のとき、会計の確定前に確認を出すか。★やめるときは false にする
+const CONFIRM_EMPTY_DISCOUNT_REASON = true;
 // 紙金券の振替で追加する金券の名前。「紙から振り替えた分」を数えるときに使うので、この名前で統一する
 const PAPER_TRANSFER_TICKET_NAME = "紙金券からの振替";
 // ポイント20P達成特典で発行するプレゼント金券の額面
@@ -398,6 +400,7 @@ export default function AdminPage() {
   const [checkoutItems, setCheckoutItems] = useState([]);
   const [checkoutDiscount, setCheckoutDiscount] = useState(0);
   const [checkoutDiscountReason, setCheckoutDiscountReason] = useState("");
+  const checkoutDiscountReasonRef = useRef(null);
   const [checkoutPaymentMethods, setCheckoutPaymentMethods] = useState([{ method: "cash", amount: 0 }]);
   const [checkoutNote, setCheckoutNote] = useState("");
   const [checkoutSalesDate, setCheckoutSalesDate] = useState(""); // 売上計上日（payments.sales_date）
@@ -3723,6 +3726,15 @@ const handleAdminQrInput = async (value) => {
     if (unissued.length > 0) {
       if (!window.confirm(`次の金券は、まだ発行し直していません。\n\n${unissued.map(i => `・${i.name}`).join("\n")}\n\n修正のときに金券は取り消されています。発行し直すときは「キャンセル」を押し、「販売して発行」を押してください（明細は増えません）。\n\nお客様の金券が残っている場合だけ、このまま確定してください。確定しますか？`)) return;
     }
+    // 値引きがないときは、理由の欄が画面から隠れているので、残っている文字を保存しない
+    const discountReason = checkoutDiscount > 0 ? checkoutDiscountReason.trim() : "";
+    // 理由のない値引きは、あとから何の値引きか分からなくなるため確認する（必須にはしない）
+    if (CONFIRM_EMPTY_DISCOUNT_REASON && checkoutDiscount > 0 && !discountReason) {
+      if (!window.confirm(`値引き${formatPrice(checkoutDiscount)}の理由が入力されていません。\n\n理由を入力する場合は「キャンセル」を押してください。\n（友人割引・スタンプ割引・ポイント利用 など）\n\n「OK」を押すと、理由なしのまま会計を確定します。`)) {
+        checkoutDiscountReasonRef.current?.focus();
+        return;
+      }
+    }
     setIsSavingPayment(true);
     try {
     // 金券販売の明細があるのに金券がそろっていない会計は確定させない（明細だけ残って金券が無い状態を作らない）。
@@ -3745,7 +3757,7 @@ const handleAdminQrInput = async (value) => {
     }
     const paymentRes = await dbFetch(`${DB_URL}/rest/v1/payments`, {
       method: "POST", headers,
-      body: JSON.stringify({ store_id: currentStore.id, customer_id: checkoutBooking?.customer_id || null, booking_id: checkoutBooking?.id || null, sales_date: checkoutSalesDate || checkoutBooking?.booking_date || jstToday(), subtotal, discount: checkoutDiscount, discount_reason: checkoutDiscountReason, total, payment_method: checkoutPaymentMethods.map(p => p.method).join(","), payment_status: "paid", notes: checkoutNote }),
+      body: JSON.stringify({ store_id: currentStore.id, customer_id: checkoutBooking?.customer_id || null, booking_id: checkoutBooking?.id || null, sales_date: checkoutSalesDate || checkoutBooking?.booking_date || jstToday(), subtotal, discount: checkoutDiscount, discount_reason: discountReason, total, payment_method: checkoutPaymentMethods.map(p => p.method).join(","), payment_status: "paid", notes: checkoutNote }),
     });
     const paymentData = await paymentRes.json();
     const paymentId = paymentData[0]?.id;
@@ -3862,7 +3874,7 @@ const handleAdminQrInput = async (value) => {
         }
       }
     }
-    setCheckoutResult({ paymentId, total, subtotal, discount: checkoutDiscount, discountReason: checkoutDiscountReason, paymentMethod: checkoutPaymentMethods.map(p => p.method).join(","), customerName: checkoutBooking?.customers?.name || "お客様", items: checkoutItems });
+    setCheckoutResult({ paymentId, total, subtotal, discount: checkoutDiscount, discountReason, paymentMethod: checkoutPaymentMethods.map(p => p.method).join(","), customerName: checkoutBooking?.customers?.name || "お客様", items: checkoutItems });
     setCheckoutComplete(true);
     fetchTodayBookings();
     fetchCompletedBookings();
@@ -6403,7 +6415,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                       </div>
                       {checkoutDiscount > 0 && (
                         <div style={{ marginBottom: 8 }}>
-                          <input value={checkoutDiscountReason} onChange={e => setCheckoutDiscountReason(e.target.value)} placeholder="値引き理由を入力..." style={{ width: "100%", padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", fontSize: 12, boxSizing: "border-box" }} />
+                          <input ref={checkoutDiscountReasonRef} value={checkoutDiscountReason} onChange={e => setCheckoutDiscountReason(e.target.value)} placeholder="値引き理由を入力..." style={{ width: "100%", padding: "6px 10px", borderRadius: 8, border: "2px solid #e8ddd0", fontSize: 12, boxSizing: "border-box" }} />
                         </div>
                       )}
                       <div style={{ display: "flex", justifyContent: "space-between", paddingTop: 8, borderTop: "2px solid #e8ddd0" }}>
