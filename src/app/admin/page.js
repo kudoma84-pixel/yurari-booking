@@ -50,11 +50,17 @@ const NOMINEE_STAFFS = ["工藤昌彦", "久保田誠", "工藤浩哉", "工藤�
 // ===== 院長料金（院長の施術は、指名料込みの金額を自動で当てる）=====
 // 会計画面で、担当が院長の施術の行を次の金額にする。金額はメニュー管理で設定する。
 //   新規のお客様（適用開始日以降に初めて来院。ownerPriceCheckOf）… course_menus.owner_price
-//   それ以外のお客様 … course_menus.owner_price_existing（適用開始日に関係なく、いつの会計でも同じ）
+//   それ以外のお客様 … course_menus.owner_price_existing
+// どちらも、売上計上日が OWNER_AUTO_PRICE_START 以降の会計だけ。それより前の会計は当時の運用（指名料は手で足す）のまま、メニューの価格にする。
 // 担当が院長でない・使う金額が空のときは、メニューの価格（従来どおり）のまま。
 // 新規かどうかの判定に失敗したときは、指名料が抜けないよう既存のお客様の金額にする。
 // ★新規のお客様の新料金をやめるときは、適用開始日を未来の日付（例 "2099-01-01"）に書き換えるだけでよい（全員が既存のお客様の金額になる）。
 const OWNER_NEW_PRICE_START = "2026-12-28";
+// 院長料金の自動適用を始めた日（売上計上日で見る）。過去の会計を開き直したときに金額が変わらないようにするためのもの。
+// OWNER_NEW_PRICE_START とは役割が違うので共用しない（共用すると、新料金をやめたときに既存のお客様の指名料まで抜ける）。
+// ★自動適用を新規・既存とも全部やめるときは、これを未来の日付に書き換える（全員がメニューの価格に戻り、指名料は手で足す運用になる）。
+const OWNER_AUTO_PRICE_START = "2026-12-28";
+const isBeforeOwnerAutoPrice = (salesDate) => /^\d{4}-\d{2}-\d{2}$/.test(salesDate || "") && salesDate < OWNER_AUTO_PRICE_START;
 // 担当者は「予約の staff_id がこの id のどれか」かつ「予約の staff_name がこの名前」のときだけ対象。
 // 工藤昌彦は院ごとに id が別（s1：南浦和、s4：戸田）。院を増やしたら id を足す。
 const OWNER_NEW_PRICE_STAFF = { name: "工藤昌彦", ids: ["s1", "s4"] };
@@ -106,7 +112,8 @@ const isOwnerCourseItem = (item) =>
 // 取得中・失敗・お客様の情報なしのときは、新規と確かめられないので既存のお客様として扱う。
 const ownerPriceFor = (item, check, salesDate) => {
   if (!isOwnerCourseItem(item)) return null;
-  // 新規の金額は、この会計の売上計上日も適用開始日以降のときだけ（会計日を過去にさかのぼって付けた場合は既存の金額）
+  if (isBeforeOwnerAutoPrice(salesDate)) return null; // 自動適用を始める前の会計は、当時のままメニューの価格
+  // 新規の金額は、この会計の売上計上日も適用開始日以降のときだけ（適用開始日より前の会計は既存の金額）
   const isNew = check?.status === "ok" && check.isExistingCustomer === false
     && /^\d{4}-\d{2}-\d{2}$/.test(salesDate || "") && salesDate >= OWNER_NEW_PRICE_START;
   const price = isNew ? item.ownerPrice : item.ownerPriceExisting;
@@ -3478,6 +3485,9 @@ const handleAdminQrInput = async (value) => {
     setOwnerPriceCheck({ ...base, ...result });
   };
 
+  // 院長料金の判定に使う売上計上日。日付の欄が空のときは、savePayment が保存する日付と同じにする
+  const ownerPriceSalesDate = checkoutSalesDate || checkoutBooking?.booking_date || jstToday();
+
   // 施術の行の金額を、院長料金の判定に合わせる（初回来院日が取れたとき・売上計上日を変えたとき・行が増えたとき）。
   // 当たらない行はメニューの価格（basePrice）に戻す。金額が変わらなければ何もしない
   useEffect(() => {
@@ -3486,7 +3496,7 @@ const handleAdminQrInput = async (value) => {
       let changed = false;
       const next = prev.map(item => {
         if (item.type !== "course" || typeof item.basePrice !== "number") return item;
-        const applied = ownerPriceFor(item, check, checkoutSalesDate);
+        const applied = ownerPriceFor(item, check, ownerPriceSalesDate);
         const price = applied ? applied.price : item.basePrice;
         const kind = applied ? applied.kind : null;
         if (item.price === price && (item.ownerPriceKind || null) === kind) return item;
@@ -3495,7 +3505,7 @@ const handleAdminQrInput = async (value) => {
       });
       return changed ? next : prev;
     });
-  }, [ownerPriceCheck, checkoutSalesDate, checkoutItems, checkoutBooking]);
+  }, [ownerPriceCheck, ownerPriceSalesDate, checkoutItems, checkoutBooking]);
 
   const startCheckout = (booking) => {
     const course = courseMenus.find(c => c.id === booking.course_id) || { name: booking.course_name, price: 0 };
@@ -6315,7 +6325,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                     {(() => {
                       // 院長料金の表示（消せない控えめな帯）。新規・既存のどちらの金額を当てたか、新規かどうかを確認できなかったかを出す
                       const [sy, sm] = OWNER_NEW_PRICE_START.split("-").map(Number);
-                      const candidate = checkoutItems.some(i => isOwnerCourseItem(i) && (i.ownerPrice || i.ownerPriceExisting));
+                      const candidate = !isBeforeOwnerAutoPrice(ownerPriceSalesDate) && checkoutItems.some(i => isOwnerCourseItem(i) && (i.ownerPrice || i.ownerPriceExisting));
                       const existingApplied = checkoutItems.some(i => i.ownerPriceKind === "existing");
                       if (candidate && ownerPriceCheck?.status === "loading") {
                         return <div style={{ marginBottom: 12, fontSize: 11, color: "#aaa" }}>料金を確認しています…</div>;
