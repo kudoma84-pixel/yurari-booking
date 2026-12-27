@@ -46,6 +46,11 @@ const ownerPriceOf = (c) => (typeof c?.owner_price === "number" && c.owner_price
 const showsOwnerPrice = (c) => c.is_first_only === true && (c.category || "整体") !== "エステ" && ownerPriceOf(c) !== null;
 // 併記の2行目「2回目以降も◯円」の金額は、このメニューの院長料金を使う（名前は course_menus.name と完全一致）
 const REPEAT_MENU_NAME = "高濃度炭酸整体(2回目以降の方)";
+// 院長（工藤昌彦は院ごとに id が別。s1：南浦和、s4：戸田）。id と名前の両方が一致したときだけ院長とみなす
+const OWNER_STAFF = { name: "工藤昌彦", ids: ["s1", "s4"] };
+const isOwnerStaff = (s) => !!s && OWNER_STAFF.ids.includes(s.id) && s.name === OWNER_STAFF.name;
+// 確認画面に出す金額。院長料金を併記しているメニューを院長が担当するときは院長料金、それ以外はメニューの価格
+const confirmPriceOf = (c, s) => (showsOwnerPrice(c) && isOwnerStaff(s) ? ownerPriceOf(c) : c.price || 0);
 
 function addMinutesToTime(timeStr, minutes) {
   const [h, m] = timeStr.split(":").map(Number);
@@ -2044,8 +2049,8 @@ function AppInner({ entry = "src" }) {
             <div style={{ background: "white", borderRadius: 16, padding: "20px 24px", border: "2px solid " + GREEN + "20", marginBottom: 20, boxShadow: "0 4px 20px rgba(0,0,0,0.06)" }}>
               {[
                 { label: "店舗", value: "癒楽里 " + (store ? store.name : "") },
-                { label: "コース①", value: course ? course.name + "（" + course.duration + " / ¥" + (course.price ? course.price.toLocaleString() : "0") + "）" : "" },
-                ...(course2 ? [{ label: "コース②", value: course2.name + "（" + course2.duration + " / ¥" + (course2.price ? course2.price.toLocaleString() : "0") + "）" }] : []),
+                { label: "コース①", value: course ? course.name + "（" + course.duration + " / ¥" + confirmPriceOf(course, staff).toLocaleString() + "）" : "" },
+                ...(course2 ? [{ label: "コース②", value: course2.name + "（" + course2.duration + " / ¥" + confirmPriceOf(course2, staff2).toLocaleString() + "）" }] : []),
                 { label: course2 ? "担当①" : "担当", value: staff ? staff.name : "" },
                 ...(course2 ? [{ label: "担当②", value: staff2 ? staff2.name : "" }] : []),
                 { label: "日時", value: date && time ? date.getFullYear() + "年" + (date.getMonth()+1) + "月" + date.getDate() + "日（" + DAYS_JP[date.getDay()] + "） " + time + "〜" + (course2 && course ? " → " + addMinutesToTime(time, parseInt((course.duration||"30分").replace(/[^0-9]/g,""))||30) + "〜（連続）" : "") : "" },
