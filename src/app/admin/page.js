@@ -50,11 +50,28 @@ const NOMINEE_STAFFS = ["工藤昌彦", "久保田誠", "工藤浩哉", "工藤�
 // ===== 院長料金（院長の施術は、指名料込みの金額を自動で当てる）=====
 // 会計画面で、担当が院長の施術の行を次の金額にする。金額はメニュー管理で設定する。
 //   新規のお客様（適用開始日以降に初めて来院。ownerPriceCheckOf）… course_menus.owner_price
-//   それ以外のお客様 … course_menus.owner_price_existing（適用開始日に関係なく、いつの会計でも同じ）
+//   それ以外のお客様 … course_menus.owner_price_existing
+// どちらも、売上計上日が OWNER_AUTO_PRICE_START 以降の会計だけ。それより前の会計は当時の運用（指名料は手で足す）のまま、メニューの価格にする。
 // 担当が院長でない・使う金額が空のときは、メニューの価格（従来どおり）のまま。
 // 新規かどうかの判定に失敗したときは、指名料が抜けないよう既存のお客様の金額にする。
 // ★新規のお客様の新料金をやめるときは、適用開始日を未来の日付（例 "2099-01-01"）に書き換えるだけでよい（全員が既存のお客様の金額になる）。
 const OWNER_NEW_PRICE_START = "2026-12-28";
+// 院長料金の自動適用を始めた日（売上計上日で見る）。過去の会計を開き直したときに金額が変わらないようにするためのもの。
+// OWNER_NEW_PRICE_START とは役割が違うので共用しない（共用すると、新料金をやめたときに既存のお客様の指名料まで抜ける）。
+// ★自動適用を新規・既存とも全部やめるときは、これを未来の日付に書き換える（全員がメニューの価格に戻り、指名料は手で足す運用になる）。
+const OWNER_AUTO_PRICE_START = "2026-12-28";
+const isBeforeOwnerAutoPrice = (salesDate) => /^\d{4}-\d{2}-\d{2}$/.test(salesDate || "") && salesDate < OWNER_AUTO_PRICE_START;
+// 会計の「修正」で、保存された明細（payment_items）を会計画面の行に戻す。
+// basePrice を持たせないので、院長料金の自動適用の対象にならず、当時の金額のまま残る。
+// 販売した金券は取り消しで削除されるため、金券の行には「まだ発行し直していない」印（needsTicketReissue）を付ける。
+const checkoutItemsFromPaymentItems = (paymentItems) =>
+  [...paymentItems].sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || ""))).map(i => ({
+    type: i.item_type || "course", name: i.item_name || "", price: Number(i.price) || 0, quantity: i.quantity ?? 1,
+    ...(i.item_type === "gift" || i.item_type === "ticket" ? { needsTicketReissue: true } : {}),
+  }));
+// 戻した金券の行のうち、このテンプレートの販売にあたる行（古い会計は「金券販売 」が付かない）
+const isRestoredTicketItemOf = (item, templateName) =>
+  !!item.needsTicketReissue && (item.name === `金券販売 ${templateName}` || item.name === templateName);
 // 担当者は「予約の staff_id がこの id のどれか」かつ「予約の staff_name がこの名前」のときだけ対象。
 // 工藤昌彦は院ごとに id が別（s1：南浦和、s4：戸田）。院を増やしたら id を足す。
 const OWNER_NEW_PRICE_STAFF = { name: "工藤昌彦", ids: ["s1", "s4"] };
@@ -106,7 +123,8 @@ const isOwnerCourseItem = (item) =>
 // 取得中・失敗・お客様の情報なしのときは、新規と確かめられないので既存のお客様として扱う。
 const ownerPriceFor = (item, check, salesDate) => {
   if (!isOwnerCourseItem(item)) return null;
-  // 新規の金額は、この会計の売上計上日も適用開始日以降のときだけ（会計日を過去にさかのぼって付けた場合は既存の金額）
+  if (isBeforeOwnerAutoPrice(salesDate)) return null; // 自動適用を始める前の会計は、当時のままメニューの価格
+  // 新規の金額は、この会計の売上計上日も適用開始日以降のときだけ（適用開始日より前の会計は既存の金額）
   const isNew = check?.status === "ok" && check.isExistingCustomer === false
     && /^\d{4}-\d{2}-\d{2}$/.test(salesDate || "") && salesDate >= OWNER_NEW_PRICE_START;
   const price = isNew ? item.ownerPrice : item.ownerPriceExisting;
@@ -756,6 +774,13 @@ const handleAdminQrInput = async (value) => {
   };
 
   const revertPayment = async (booking) => {
+    // 院長料金の自動適用を始める前の会計は、保存された明細と値引きのまま開き直す（それ以降は従来どおり予約から組み立てる）
+    const restoresSaved = !!booking.payment && isBeforeOwnerAutoPrice(booking.salesDate);
+    // 取り消すと明細は消えるので、読めていないまま進めない
+    if (restoresSaved && !Array.isArray(booking.paymentItems)) {
+      alert("当時の明細を読み込めていないため、修正を中止しました（会計は取り消していません）。\n画面を開き直して、もう一度お試しください。");
+      return;
+    }
     if (!window.confirm("この会計を取り消します。\n\nこの会計で行った金券の使用・販売・プレゼントもすべて取り消されます。\n再会計時に金券操作もやり直してください。\n\nよろしいですか？")) return;
     // ポイント特典の金券は取り消しでは削除しない（残す）。再会計で再び20Pに達しても、
     // この会計（booking_id）の特典は発行済みとして再発行しないので、残しておけば1枚のままになる。
@@ -909,9 +934,19 @@ const handleAdminQrInput = async (value) => {
     const course = courseMenus.find(c => c.name === booking.course_name);
     // 再会計でも院長の新料金の判定をやり直す（初回来院日はここで1回だけ取る）
     loadOwnerPriceCheck(booking);
-    setCheckoutItems([courseCheckoutItem(course ? { ...course, name: booking.course_name } : null, booking)]);
-    setCheckoutDiscount(0);
-    setCheckoutDiscountReason("");
+    const savedItems = restoresSaved ? checkoutItemsFromPaymentItems(booking.paymentItems) : [];
+    // 明細が1行も残っていない会計は、予約のメニューから組み立てる
+    const reopenedItems = savedItems.length > 0 ? savedItems : [courseCheckoutItem(course ? { ...course, name: booking.course_name } : null, booking)];
+    const reopenedDiscount = restoresSaved ? booking.payment.discount || 0 : 0;
+    setCheckoutItems(reopenedItems);
+    setCheckoutDiscount(reopenedDiscount);
+    setCheckoutDiscountReason(restoresSaved ? booking.payment.discount_reason || "" : "");
+    if (restoresSaved) {
+      const reopenedTotal = Math.max(0, reopenedItems.reduce((sum, i) => sum + i.price * i.quantity, 0) - reopenedDiscount);
+      if (reopenedTotal !== booking.payment.total) {
+        alert(`当時の明細がそろっていないため、合計が当時と違います。\n\n当時の合計：${formatPrice(booking.payment.total || 0)}\nいまの合計：${formatPrice(reopenedTotal)}\n\n会計を確定する前に、明細を確認してください。`);
+      }
+    }
     setCheckoutPaymentMethods([{ method: "cash", amount: 0 }]);
     fetchProducts();
     fetchCourseMenus();
@@ -3481,6 +3516,9 @@ const handleAdminQrInput = async (value) => {
     setOwnerPriceCheck({ ...base, ...result });
   };
 
+  // 院長料金の判定に使う売上計上日。日付の欄が空のときは、savePayment が保存する日付と同じにする
+  const ownerPriceSalesDate = checkoutSalesDate || checkoutBooking?.booking_date || jstToday();
+
   // 施術の行の金額を、院長料金の判定に合わせる（初回来院日が取れたとき・売上計上日を変えたとき・行が増えたとき）。
   // 当たらない行はメニューの価格（basePrice）に戻す。金額が変わらなければ何もしない
   useEffect(() => {
@@ -3489,7 +3527,7 @@ const handleAdminQrInput = async (value) => {
       let changed = false;
       const next = prev.map(item => {
         if (item.type !== "course" || typeof item.basePrice !== "number") return item;
-        const applied = ownerPriceFor(item, check, checkoutSalesDate);
+        const applied = ownerPriceFor(item, check, ownerPriceSalesDate);
         const price = applied ? applied.price : item.basePrice;
         const kind = applied ? applied.kind : null;
         if (item.price === price && (item.ownerPriceKind || null) === kind) return item;
@@ -3498,7 +3536,7 @@ const handleAdminQrInput = async (value) => {
       });
       return changed ? next : prev;
     });
-  }, [ownerPriceCheck, checkoutSalesDate, checkoutItems, checkoutBooking]);
+  }, [ownerPriceCheck, ownerPriceSalesDate, checkoutItems, checkoutBooking]);
 
   const startCheckout = (booking) => {
     const course = courseMenus.find(c => c.id === booking.course_id) || { name: booking.course_name, price: 0 };
@@ -3507,6 +3545,8 @@ const handleAdminQrInput = async (value) => {
     // 売上計上日の既定値は予約日。予約日がなければ本日
     setCheckoutSalesDate(booking.booking_date || jstToday());
     setCheckoutDiscount(0);
+    // 前のお客様の値引き理由を次の会計に持ち越さない
+    setCheckoutDiscountReason("");
     setCheckoutPaymentMethods([{ method: "cash", amount: 0 }]);
     setCheckoutNote("");
     setCheckoutComplete(false);
@@ -3680,6 +3720,11 @@ const handleAdminQrInput = async (value) => {
       if (ticketOverCounts.purchase > 0) lines.push(`購入金券：${ticketPayCounts.purchase}枚を指定／システム上の保有は${heldPurchaseTickets.length}枚です。`);
       if (ticketOverCounts.present > 0) lines.push(`プレゼント金券：${ticketPayCounts.present}枚を指定／システム上の保有は${heldPresentTickets.length}枚です。`);
       if (!window.confirm(`${lines.join("\n")}\n\n紙の金券ですか？\n\n続行すると、システム上の保有分のみ引き落とし、超過分は未登録の金券として記録します。`)) return;
+    }
+    // 修正で戻した金券の行は、取り消しで金券が削除されている。発行し直さずに確定すると、代金だけ残って金券が無くなる
+    const unissued = checkoutItems.filter(i => i.needsTicketReissue);
+    if (unissued.length > 0) {
+      if (!window.confirm(`次の金券は、まだ発行し直していません。\n\n${unissued.map(i => `・${i.name}`).join("\n")}\n\n修正のときに金券は取り消されています。発行し直すときは「キャンセル」を押し、「販売して発行」を押してください（明細は増えません）。\n\nお客様の金券が残っている場合だけ、このまま確定してください。確定しますか？`)) return;
     }
     // 値引きがないときは、理由の欄が画面から隠れているので、残っている文字を保存しない
     const discountReason = checkoutDiscount > 0 ? checkoutDiscountReason.trim() : "";
@@ -6327,7 +6372,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                     {(() => {
                       // 院長料金の表示（消せない控えめな帯）。新規・既存のどちらの金額を当てたか、新規かどうかを確認できなかったかを出す
                       const [sy, sm] = OWNER_NEW_PRICE_START.split("-").map(Number);
-                      const candidate = checkoutItems.some(i => isOwnerCourseItem(i) && (i.ownerPrice || i.ownerPriceExisting));
+                      const candidate = !isBeforeOwnerAutoPrice(ownerPriceSalesDate) && checkoutItems.some(i => isOwnerCourseItem(i) && (i.ownerPrice || i.ownerPriceExisting));
                       const existingApplied = checkoutItems.some(i => i.ownerPriceKind === "existing");
                       if (candidate && ownerPriceCheck?.status === "loading") {
                         return <div style={{ marginBottom: 12, fontSize: 11, color: "#aaa" }}>料金を確認しています…</div>;
@@ -6608,7 +6653,12 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                               await fetchCustomerTickets(checkoutBooking.customer_id);
                               setCheckoutSellTicketId("");
                               // 合計に追加。会計確定時（savePayment）に、この発行グループの金券が全枚数そろっているかを再確認する
-                              setCheckoutItems(prev => [...prev, { type: "gift", name: `金券販売 ${template.name}`, price: spec.salePrice, quantity: 1, ticketGroupId: groupId, ticketCount: count }]);
+                              // 修正で戻した同じ金券の行があれば、行は増やさず（金額も当時のまま）、発行した金券をその行に結びつける
+                              setCheckoutItems(prev => {
+                                const idx = prev.findIndex(i => isRestoredTicketItemOf(i, template.name));
+                                if (idx < 0) return [...prev, { type: "gift", name: `金券販売 ${template.name}`, price: spec.salePrice, quantity: 1, ticketGroupId: groupId, ticketCount: count }];
+                                return prev.map((i, k) => k === idx ? { ...i, needsTicketReissue: false, ticketGroupId: groupId, ticketCount: count } : i);
+                              });
                               alert(`${template.name}を${count}枚発行しました`);
                             } finally {
                               setIsIssuingGiftTicket(false);
