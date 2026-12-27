@@ -7,6 +7,7 @@ import { isWithinShift } from "../_lib/shift-hours";
 import HomeScreenGuide from "../_lib/HomeScreenGuide";
 import { storeTel, formatDeadlineTime } from "../_lib/store-contacts";
 import { TERMS_VERSION, TERMS_RULES_TITLE, TERMS_RULES, TERMS_NOTES_TITLE, TERMS_NOTES } from "../_lib/terms";
+import { toJstDate } from "../_lib/db-time";
 import IntakeForm from "../monshin/IntakeForm";
 
 // 予約フォームのデータはすべて /api/booking-form/* などのサーバーAPIを経由する（Supabase を直接呼ばない）。
@@ -40,17 +41,39 @@ const ORANGE = "#e07b39";
 const CREAM = "#fdf8f0";
 const DARK = "#1a1a1a";
 
-// 院長料金（course_menus.owner_price）。空・0・数値でないものは null
-const ownerPriceOf = (c) => (typeof c?.owner_price === "number" && c.owner_price > 0 ? c.owner_price : null);
-// 「院長 ◯円 ／ スタッフ ◯円」と併記するのは、院長料金の入った整体の初回限定メニューだけ（2回目以降・エステは今までどおり）
-const showsOwnerPrice = (c) => c.is_first_only === true && (c.category || "整体") !== "エステ" && ownerPriceOf(c) !== null;
-// 併記の2行目「2回目以降も◯円」の金額は、このメニューの院長料金を使う（名前は course_menus.name と完全一致）
+// ===== 院長料金の表示（整体のメニューだけ。エステは今までどおり）=====
+// 金額は course_menus の列から読む。owner_price：新規のお客様、owner_price_existing：既存のお客様（どちらも指名料込み）。空・0・数値でないものは null
+const validOwnerPrice = (v) => (typeof v === "number" && v > 0 ? v : null);
+// この日（日本時間）以降に登録された方を新規のお客様とする。admin/page.js の OWNER_NEW_PRICE_START と揃えること
+const OWNER_NEW_PRICE_START = "2026-12-28";
+// ご本人が分かっているときの区分："existing"（既存）・"new"（新規）。分からない・登録日が取れないときは null
+const customerPriceKind = (customer) => {
+  const registered = toJstDate(customer?.created_at).replace(/\//g, "-");
+  return registered ? (registered < OWNER_NEW_PRICE_START ? "existing" : "new") : null;
+};
+// メニューごとの表示。{ price }：院長とスタッフの金額を並べる、{ unknown: true }：院長の金額は出さず案内を出す、null：メニューの価格だけ
+//   初回限定は「初めての方」が選ぶものなので、分からないときは新規のお客様として扱う
+//   その方に当てはまる金額が空のときは、会計もメニューの価格になるので価格だけを出す
+const ownerPriceViewOf = (c, kind) => {
+  const newPrice = validOwnerPrice(c?.owner_price), existingPrice = validOwnerPrice(c?.owner_price_existing);
+  if (!c || c.category === "エステ" || (!newPrice && !existingPrice)) return null;
+  if (!kind && c.is_first_only !== true) return { unknown: true };
+  const price = kind === "existing" ? existingPrice : newPrice;
+  return price ? { price } : null;
+};
+// 初回限定の併記の2行目「2回目以降も◯円」の金額は、このメニューの院長料金を使う（名前は course_menus.name と完全一致）
 const REPEAT_MENU_NAME = "高濃度炭酸整体(2回目以降の方)";
+const OWNER_PRICE_VARIES = "※院長をご指名の場合は料金が異なります";
 // 院長（工藤昌彦は院ごとに id が別。s1：南浦和、s4：戸田）。id と名前の両方が一致したときだけ院長とみなす
 const OWNER_STAFF = { name: "工藤昌彦", ids: ["s1", "s4"] };
 const isOwnerStaff = (s) => !!s && OWNER_STAFF.ids.includes(s.id) && s.name === OWNER_STAFF.name;
-// 確認画面に出す金額。院長料金を併記しているメニューを院長が担当するときは院長料金、それ以外はメニューの価格
-const confirmPriceOf = (c, s) => (showsOwnerPrice(c) && isOwnerStaff(s) ? ownerPriceOf(c) : c.price || 0);
+// 確認画面に出す金額。担当が院長ならコースを選ぶ画面と同じ院長の金額、それ以外はメニューの価格。
+// 院長の金額が分からないときは、メニューの価格を院長の金額と取り違えないように書く
+const confirmPriceText = (c, s, kind) => {
+  const view = isOwnerStaff(s) ? ownerPriceViewOf(c, kind) : null;
+  if (view?.unknown) return "スタッフ ¥" + (c.price || 0).toLocaleString() + " " + OWNER_PRICE_VARIES;
+  return "¥" + (view?.price || c.price || 0).toLocaleString();
+};
 
 function addMinutesToTime(timeStr, minutes) {
   const [h, m] = timeStr.split(":").map(Number);
@@ -374,9 +397,10 @@ function AppInner({ entry = "src" }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [courses, setCourses] = useState([]);
-  const repeatOwnerPrice = ownerPriceOf(courses.find(c => c.name === REPEAT_MENU_NAME));
   const [staffList, setStaffList] = useState([]);
   const [existingCustomer, setExistingCustomer] = useState(null);
+  const priceKind = customerPriceKind(existingCustomer);
+  const repeatOwnerPrice = ownerPriceViewOf(courses.find(c => c.name === REPEAT_MENU_NAME), priceKind || "new")?.price;
   // existingCustomer をどう特定したか（予約登録時にサーバーのログへ渡す）
   const customerMatchRef = useRef(null);
   const [sameDayLeadTime, setSameDayLeadTime] = useState(60);
@@ -1831,7 +1855,9 @@ function AppInner({ entry = "src" }) {
                       const catMatch = (c.category || "整体") === courseCategory;
                       const visitMatch = courseVisitType === "初回の方" ? c.is_first_only === true : c.is_first_only !== true;
                       return catMatch && visitMatch;
-                    }).map(c => (
+                    }).map(c => {
+                      const view = ownerPriceViewOf(c, priceKind);
+                      return (
                       <div key={c.id} onClick={() => setCourse(c)} style={{ background: course && course.id === c.id ? GREEN + "15" : "white", border: "2px solid " + (course && course.id === c.id ? GREEN : "#e8ddd0"), borderRadius: 16, padding: "18px 20px", cursor: "pointer", boxShadow: "0 2px 8px rgba(0,0,0,0.06)" }}>
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                           <div style={{ flex: 1 }}>
@@ -1839,20 +1865,22 @@ function AppInner({ entry = "src" }) {
                             <div style={{ fontSize: 12, color: "#888" }}>{c.description}</div>
                           </div>
                           <div style={{ textAlign: "right", marginLeft: 12 }}>
-                            {!showsOwnerPrice(c) && <div style={{ fontSize: 18, fontWeight: 700, color: ORANGE }}>{"¥" + (c.price ? c.price.toLocaleString() : "0")}</div>}
-                            <div style={{ fontSize: 11, color: "#aaa", whiteSpace: showsOwnerPrice(c) ? "nowrap" : undefined }}>{c.duration}</div>
+                            {!view && <div style={{ fontSize: 18, fontWeight: 700, color: ORANGE }}>{"¥" + (c.price ? c.price.toLocaleString() : "0")}</div>}
+                            <div style={{ fontSize: 11, color: "#aaa", whiteSpace: view ? "nowrap" : undefined }}>{c.duration}</div>
                           </div>
                         </div>
-                        {showsOwnerPrice(c) && (
+                        {view && (
                           <div style={{ marginTop: 8 }}>
                             <div style={{ fontSize: 15, fontWeight: 700, color: ORANGE, lineHeight: 1.5 }}>
-                              <span style={{ whiteSpace: "nowrap" }}>院長 {c.owner_price.toLocaleString()}円</span>{" ／ "}<span style={{ whiteSpace: "nowrap" }}>スタッフ {(c.price || 0).toLocaleString()}円</span>
+                              {view.price && <><span style={{ whiteSpace: "nowrap" }}>院長 {view.price.toLocaleString()}円</span>{" ／ "}</>}<span style={{ whiteSpace: "nowrap" }}>スタッフ {(c.price || 0).toLocaleString()}円</span>
                             </div>
-                            {repeatOwnerPrice && <div style={{ fontSize: 11, color: "#888", marginTop: 2, lineHeight: 1.5 }}>※院長をご指名の場合、2回目以降も{repeatOwnerPrice.toLocaleString()}円です</div>}
+                            {view.unknown && <div style={{ fontSize: 11, color: "#888", marginTop: 2, lineHeight: 1.5 }}>{OWNER_PRICE_VARIES}<br />LINE連携でお客様の料金が表示されます</div>}
+                            {view.price && c.is_first_only === true && repeatOwnerPrice && <div style={{ fontSize: 11, color: "#888", marginTop: 2, lineHeight: 1.5 }}>※院長をご指名の場合、2回目以降も{repeatOwnerPrice.toLocaleString()}円です</div>}
                           </div>
                         )}
                       </div>
-                    ))}
+                      );
+                    })}
                     {courses.filter(c => {
                       const catMatch = (c.category || "整体") === courseCategory;
                       const visitMatch = courseVisitType === "初回の方" ? c.is_first_only === true : c.is_first_only !== true;
@@ -2049,8 +2077,8 @@ function AppInner({ entry = "src" }) {
             <div style={{ background: "white", borderRadius: 16, padding: "20px 24px", border: "2px solid " + GREEN + "20", marginBottom: 20, boxShadow: "0 4px 20px rgba(0,0,0,0.06)" }}>
               {[
                 { label: "店舗", value: "癒楽里 " + (store ? store.name : "") },
-                { label: "コース①", value: course ? course.name + "（" + course.duration + " / ¥" + confirmPriceOf(course, staff).toLocaleString() + "）" : "" },
-                ...(course2 ? [{ label: "コース②", value: course2.name + "（" + course2.duration + " / ¥" + confirmPriceOf(course2, staff2).toLocaleString() + "）" }] : []),
+                { label: "コース①", value: course ? course.name + "（" + course.duration + " / " + confirmPriceText(course, staff, priceKind) + "）" : "" },
+                ...(course2 ? [{ label: "コース②", value: course2.name + "（" + course2.duration + " / " + confirmPriceText(course2, staff2, priceKind) + "）" }] : []),
                 { label: course2 ? "担当①" : "担当", value: staff ? staff.name : "" },
                 ...(course2 ? [{ label: "担当②", value: staff2 ? staff2.name : "" }] : []),
                 { label: "日時", value: date && time ? date.getFullYear() + "年" + (date.getMonth()+1) + "月" + date.getDate() + "日（" + DAYS_JP[date.getDay()] + "） " + time + "〜" + (course2 && course ? " → " + addMinutesToTime(time, parseInt((course.duration||"30分").replace(/[^0-9]/g,""))||30) + "〜（連続）" : "") : "" },
