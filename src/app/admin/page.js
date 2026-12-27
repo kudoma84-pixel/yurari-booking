@@ -3504,6 +3504,8 @@ const handleAdminQrInput = async (value) => {
     // 売上計上日の既定値は予約日。予約日がなければ本日
     setCheckoutSalesDate(booking.booking_date || jstToday());
     setCheckoutDiscount(0);
+    // 前のお客様の値引き理由を次の会計に持ち越さない
+    setCheckoutDiscountReason("");
     setCheckoutPaymentMethods([{ method: "cash", amount: 0 }]);
     setCheckoutNote("");
     setCheckoutComplete(false);
