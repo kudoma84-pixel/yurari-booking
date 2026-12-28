@@ -72,6 +72,29 @@ const checkoutItemsFromPaymentItems = (paymentItems) =>
 // 戻した金券の行のうち、このテンプレートの販売にあたる行（古い会計は「金券販売 」が付かない）
 const isRestoredTicketItemOf = (item, templateName) =>
   !!item.needsTicketReissue && (item.name === `金券販売 ${templateName}` || item.name === templateName);
+// 「修正」を押しても元の会計を取り消さず、確定したときに新しい会計へ差し替える。「戻る」を押せば何も変わらない。
+// ★やめるときは false にする（「修正」を押した時点で会計を取り消し、金券も取り消してから作り直す、以前の動きに戻る）
+const REVISE_WITHOUT_CANCEL = true;
+// 修正画面に出す明細。元の会計の明細を引き継ぐ。
+// 金券の行には carriedTicket を付ける（金券は元の会計で発行済みで、そのまま残っているという印）。
+// 自動適用を始めた日以降の会計は、予約の施術の行だけを予約から組み立て直し（courseItem）、院長料金の自動適用の対象にする。ほかの行はそのまま引き継ぐ。
+const revisionItemsOf = (paymentItems, booking, salesDate, courseItem) => {
+  const saved = checkoutItemsFromPaymentItems(paymentItems).map(({ needsTicketReissue, ...i }) => needsTicketReissue ? { ...i, carriedTicket: true } : i);
+  if (saved.length === 0) return [courseItem || courseCheckoutItem(null, booking)];
+  if (isBeforeOwnerAutoPrice(salesDate) || !courseItem) return saved;
+  let idx = saved.findIndex(i => i.type === "course" && i.name === booking.course_name);
+  if (idx < 0) idx = saved.findIndex(i => i.type === "course");
+  return idx < 0 ? saved : saved.map((i, k) => k === idx ? { ...courseItem, quantity: i.quantity } : i);
+};
+// 修正画面に出す支払い方法。金券払いの行には carried を付け、金額も使った金券もそのままにする（枚数を選び直すまで動かさない）。
+// 内訳が残っていない会計は payment_method の文字から作る。1種類だけなら、その方法で全額を払ったものとする
+const revisionPaymentMethodsOf = (payment) => {
+  const known = (raw) => PAYMENT_METHODS.find(m => m.id === raw || m.name === raw)?.id || raw || "cash";
+  const saved = (payment.payment_methods || []).map(pm => ({ method: known(pm.method), amount: pm.amount || 0 }));
+  const names = String(payment.payment_method || "cash").split(",").map(x => known(x.trim()));
+  const rows = saved.length > 0 ? saved : names.map(method => ({ method, amount: names.length === 1 ? payment.total || 0 : 0 }));
+  return rows.map(pm => pm.method === "ticket" ? { ...pm, carried: true } : pm);
+};
 // 担当者は「予約の staff_id がこの id のどれか」かつ「予約の staff_name がこの名前」のときだけ対象。
 // 工藤昌彦は院ごとに id が別（s1：南浦和、s4：戸田）。院を増やしたら id を足す。
 const OWNER_NEW_PRICE_STAFF = { name: "工藤昌彦", ids: ["s1", "s4"] };
@@ -410,6 +433,8 @@ export default function AdminPage() {
   const ownerPriceReqRef = useRef(0);
   const [checkoutFreeProduct, setCheckoutFreeProduct] = useState({ name: "", price: "", quantity: 1 });
   const [checkoutComplete, setCheckoutComplete] = useState(false);
+  const [checkoutRevision, setCheckoutRevision] = useState(null); // 修正中の会計（元の会計と、その会計の金券）。新しい会計なら null
+  const [checkoutListDate, setCheckoutListDate] = useState(null); // 会計一覧で選んでいる日付（null は今日）
   const [checkoutResult, setCheckoutResult] = useState(null);
   const [todayBookings, setTodayBookings] = useState([]);
   const [staffMembers, setStaffMembers] = useState([]);
@@ -773,27 +798,101 @@ const handleAdminQrInput = async (value) => {
     setCompletedBookings(rows);
   };
 
-  const revertPayment = async (booking) => {
+  // この会計（予約）で発行した金券（sold：販売、gifted：プレゼント）と、この会計で使った金券（used）を調べる。読むだけ。失敗したら null。
+  // 発行元は notes で判定する。notes の記録がない古い金券は、booking_id がこの会計のまま未使用で残っているものを手がかりにし、
+  // 同じ発行グループ（purchase_group_id）の残りも、同じ会計で発行したものとして数える。
+  const loadBookingTickets = async (bookingId) => {
+    const url = `${DB_URL}/rest/v1/gift_tickets`;
+    const cols = "select=*,customers(name)";
+    const marks = { sold: "sold_at_checkout", gifted: "gifted_at_checkout" };
+    const notesOf = (action) => encodeURIComponent(`("${checkoutIssueNotes(action, bookingId)}")`);
+    const [byBooking, soldByNotes, giftedByNotes] = await Promise.all([
+      fetchJsonArray(`${url}?booking_id=eq.${bookingId}&${cols}&order=id.asc`, headers, "会計の金券：この会計で使った金券"),
+      fetchJsonArray(`${url}?notes=in.${notesOf(marks.sold)}&${cols}`, headers, "会計の金券：販売した金券"),
+      fetchJsonArray(`${url}?notes=in.${notesOf(marks.gifted)}&${cols}`, headers, "会計の金券：プレゼントした金券"),
+    ]);
+    if (!byBooking || !soldByNotes || !giftedByNotes) return null;
+    const legacy = (action) => byBooking.filter(t => t.status === "active" && !t.notes && t.checkout_action === action);
+    const uniq = (list) => [...new Map(list.map(t => [t.id, t])).values()];
+    let sold = uniq([...soldByNotes, ...legacy(marks.sold)]);
+    const groups = [...new Set(sold.map(t => t.purchase_group_id).filter(Boolean))];
+    if (groups.length > 0) {
+      const members = await fetchJsonArray(`${url}?purchase_group_id=in.(${groups.join(",")})&${cols}`, headers, "会計の金券：同じ発行グループの金券");
+      if (members === null) return null;
+      sold = uniq([...sold, ...members]);
+    }
+    return { sold, gifted: uniq([...giftedByNotes, ...legacy(marks.gifted)]), used: byBooking.filter(t => t.status === "used") };
+  };
+
+  // 「修正」：元の会計を残したまま、その内容を会計画面に開く。ここでは何も書き込まない。
+  const openRevision = async (row) => {
+    const stop = (why) => alert(`${why}\n会計は変わっていません。画面を開き直して、もう一度お試しください。`);
+    // 一覧を開いたあとに変わっていることがあるので、必ず読み直す
+    const [pays, items, tickets] = await Promise.all([
+      fetchJsonArray(`${DB_URL}/rest/v1/payments?booking_id=eq.${row.id}&select=*,payment_methods(method,amount)`, headers, "会計の修正：元の会計"),
+      fetchJsonArray(`${DB_URL}/rest/v1/payment_items?payment_id=eq.${row.payment.id}&select=*`, headers, "会計の修正：元の明細"),
+      loadBookingTickets(row.id),
+    ]);
+    if (!pays || !items || !tickets) { stop("元の会計を読み込めませんでした。"); return; }
+    const payment = pays.find(p => p.id === row.payment.id);
+    if (!payment) { stop("この会計は、すでに取り消されているか、修正されています。"); return; }
+    const salesDate = paymentSalesDate(payment);
+    const { payment: _p, paymentItems: _i, salesDate: _s, ...booking } = row;
+    // 同じ予約に会計が複数あるときは、どの会計の金券か決められないので、金券は自動では動かさない
+    const ticketsKnown = pays.length === 1;
+    setCheckoutRevision({
+      payment, ticketsKnown,
+      soldTickets: ticketsKnown ? tickets.sold : [], // 金券払いの記録がない会計は、予約に使用済みの金券がひもづいていても、この修正では動かさない
+      usedTickets: ticketsKnown && revisionPaymentMethodsOf(payment).some(p => p.carried) ? tickets.used : [],
+      items,
+      hadSoldLine: items.some(i => i.item_type === "gift" || i.item_type === "ticket"),
+      hadPoint: isPointEligibleItems(items),
+    });
+    setSelectedCompletedPayment(null);
+    setCheckoutBooking(booking);
+    setCheckoutSalesDate(salesDate);
+    loadOwnerPriceCheck(booking);
+    // メニューが見つからないとき（名前が変わった・削除された）は、保存された行をそのまま使う
+    const course = courseMenus.find(c => c.id === booking.course_id) || courseMenus.find(c => c.name === booking.course_name);
+    setCheckoutItems(revisionItemsOf(items, booking, salesDate, course ? courseCheckoutItem({ ...course, name: booking.course_name || course.name }, booking) : null));
+    setCheckoutDiscount(payment.discount || 0);
+    setCheckoutDiscountReason(payment.discount_reason || "");
+    setCheckoutPaymentMethods(revisionPaymentMethodsOf(payment));
+    setCheckoutNote(payment.notes || "");
+    setCheckoutComplete(false);
+    setCheckoutResult(null);
+    setSelectedTicket(null);
+    setCustomerTickets([]);
+    setConnectedBooking(null);
+    setIncludeConnectedBooking(false);
+    if (booking.customer_id) fetchCustomerTickets(booking.customer_id);
+  };
+
+  // 会計を取り消して、会計前（施術済み）に戻す。
+  // reopen：取り消したあと再会計の画面を開くか（REVISE_WITHOUT_CANCEL が false のときの「修正」）
+  const revertPayment = async (booking, { reopen = false } = {}) => {
     // 院長料金の自動適用を始める前の会計は、保存された明細と値引きのまま開き直す（それ以降は従来どおり予約から組み立てる）
     const restoresSaved = !!booking.payment && isBeforeOwnerAutoPrice(booking.salesDate);
     // 取り消すと明細は消えるので、読めていないまま進めない
-    if (restoresSaved && !Array.isArray(booking.paymentItems)) {
+    if (reopen && restoresSaved && !Array.isArray(booking.paymentItems)) {
       alert("当時の明細を読み込めていないため、修正を中止しました（会計は取り消していません）。\n画面を開き直して、もう一度お試しください。");
       return;
     }
-    if (!window.confirm("この会計を取り消します。\n\nこの会計で行った金券の使用・販売・プレゼントもすべて取り消されます。\n再会計時に金券操作もやり直してください。\n\nよろしいですか？")) return;
+    const pastNote = !reopen && restoresSaved ? "\n\n※過去の会計です。取り消すと当時の明細と値引きは残らず、「会計する」から開き直すと当時と違う金額になります。金額や支払い方法を直すだけなら、取り消さずに「修正を確定する」を使ってください。" : "";
+    if (!window.confirm(`この会計を取り消します。\n\nこの会計で行った金券の使用・販売・プレゼントもすべて取り消されます。\n再会計時に金券操作もやり直してください。${pastNote}\n\nよろしいですか？`)) return;
     // ポイント特典の金券は取り消しでは削除しない（残す）。再会計で再び20Pに達しても、
     // この会計（booking_id）の特典は発行済みとして再発行しないので、残しておけば1枚のままになる。
     const issueMarks = Object.keys(CHECKOUT_ISSUE_LABELS).filter(a => a !== POINT_REWARD_CHECKOUT_ACTION);
     const issuedHereFilter = `notes=in.${encodeURIComponent(`(${issueMarks.map(a => `"${checkoutIssueNotes(a, booking.id)}"`).join(",")})`)}`;
     // この会計で発行した金券のうち、別の会計ですでに使われたもの（③）を、何かを削除・変更する前に確認する。
     // 確認できなかったときは「他で使われた金券なし」とみなさず、取り消しそのものを中止する。
-    const issuedUsed = await fetchJsonArray(`${DB_URL}/rest/v1/gift_tickets?${issuedHereFilter}&status=eq.used&select=id,booking_id`, headers, "会計取り消し：金券の使用状況の確認");
-    if (issuedUsed === null) {
+    // 発行元の記録がない古い金券も、同じ発行グループに未使用の分が残っていれば数えられる（loadBookingTickets）。
+    const issuedTickets = await loadBookingTickets(booking.id);
+    if (issuedTickets === null) {
       alert("金券の使用状況を確認できませんでした。取り消しを中止しました。\nもう一度お試しください");
       return;
     }
-    const usedElsewhere = issuedUsed.filter(t => String(t.booking_id) !== String(booking.id));
+    const usedElsewhere = [...issuedTickets.sold, ...issuedTickets.gifted].filter(t => t.status === "used" && String(t.booking_id) !== String(booking.id));
     // ③があるときは、まだ何も削除・変更していないこの時点で、続けるかを確かめる。
     // 取り消し後のアラートだけだと、スタッフが取り消せたものと思って販売をやり直し、金券が二重に発行されるため。
     if (usedElsewhere.length > 0) {
@@ -890,8 +989,9 @@ const handleAdminQrInput = async (value) => {
           "\n\n画面を開き直して、状態を確認してください。"
         );
         setSelectedCompletedPayment(null);
-        fetchCompletedBookings();
-        fetchTodayBookings();
+        setCheckoutBooking(null);
+        fetchCompletedBookings(checkoutListDate);
+        fetchTodayBookings(checkoutListDate);
         return;
       }
       doneLabels.push(steps[i].label);
@@ -924,9 +1024,11 @@ const handleAdminQrInput = async (value) => {
       alert(`この会計で発行した金券のうち${usedElsewhere.length}枚は、すでに別の会計で使用済みのため回収できません。\n（再会計で金券の販売・プレゼントをやり直すと、その分多く発行されます）\n\n※ 取り消し前にご確認いただいた分です`);
     }
     setSelectedCompletedPayment(null);
-    fetchCompletedBookings();
-    fetchTodayBookings();
+    fetchCompletedBookings(checkoutListDate);
+    fetchTodayBookings(checkoutListDate);
+    if (!reopen) { setCheckoutBooking(null); return; }
     // 再会計画面へ
+    setCheckoutRevision(null);
     setCheckoutBooking({ ...booking, customers: booking.customers });
     // 修正時は元の会計の売上計上日を引き継ぐ（再会計の画面で変更も可能）
     setCheckoutSalesDate(booking.salesDate || booking.booking_date || jstToday());
@@ -3335,7 +3437,7 @@ const handleAdminQrInput = async (value) => {
 
   useEffect(() => {
     if (loggedIn && tab === "shifts") { fetchMonthShifts(); fetchShiftPlans(); fetchStaffMembers(); }
-    if (loggedIn && tab === "checkout") { fetchTodayBookings(); fetchCompletedBookings(); fetchProducts(); fetchCourseMenus(); fetchSubMenus(); fetchGiftTicketTemplates(); }
+    if (loggedIn && tab === "checkout") { setCheckoutListDate(null); fetchTodayBookings(); fetchCompletedBookings(); fetchProducts(); fetchCourseMenus(); fetchSubMenus(); fetchGiftTicketTemplates(); }
     if (loggedIn && tab === "settings") { fetchStaffMembers(); fetchCourseMenus(); fetchProducts(); fetchSubMenus(); fetchStoreSettings(); fetchGiftTicketTemplates(); }
     if (loggedIn && tab === "calendar") { fetchStaffMembers(); if (selectedDate) { fetchAll(selectedDate); fetchSubAll(selectedDate); } }
     if (loggedIn && tab === "checkin") { fetchTodayReceived(); }
@@ -3540,6 +3642,7 @@ const handleAdminQrInput = async (value) => {
 
   const startCheckout = (booking) => {
     const course = courseMenus.find(c => c.id === booking.course_id) || { name: booking.course_name, price: 0 };
+    setCheckoutRevision(null);
     setCheckoutBooking(booking);
     loadOwnerPriceCheck(booking);
     // 売上計上日の既定値は予約日。予約日がなければ本日
@@ -3616,6 +3719,10 @@ const handleAdminQrInput = async (value) => {
 
   const updateQuantity = (index, qty) => {
     if (qty <= 0) { removeItem(index); return; }
+    if (checkoutItems[index]?.carriedTicket && qty > checkoutItems[index].quantity) {
+      alert("金券を追加で販売するときは、「販売して発行」を押してください。");
+      return;
+    }
     setCheckoutItems(checkoutItems.map((item, i) => i === index ? { ...item, quantity: qty } : item));
   };
 
@@ -3624,8 +3731,22 @@ const handleAdminQrInput = async (value) => {
 
   // ── 金券払い（枚数指定） ──────────────────────────────
   // customerTickets は fetchCustomerTickets で取得した「使える金券」（共有グループ分を含む・期限の近い順）
-  const heldPurchaseTickets = customerTickets.filter(t => t.ticket_type === "purchase");
-  const heldPresentTickets = customerTickets.filter(t => t.ticket_type === "present");
+  // 会計の修正中：元の会計の金券払いを引き継いでいる間（carried）は、使った金券に触れない。
+  // 金券払いを選び直すときは、元の会計で使った金券も「使える金券」の先頭に入れる（同じ枚数を選べば同じ金券のまま）。
+  // 金券販売の行を消したときは、この会計で売った金券は取り消すので、使える金券から外す。
+  const revisionKeepsTicketPay = !!checkoutRevision && checkoutPaymentMethods.some(p => p.carried);
+  const revisionCancelsSale = !!checkoutRevision?.hadSoldLine && !checkoutItems.some(i => i.carriedTicket);
+  const revisionNewGroups = checkoutItems.map(i => i.ticketGroupId).filter(Boolean);
+  const revisionSoldTickets = (checkoutRevision?.soldTickets || []).filter(t => !revisionNewGroups.includes(t.purchase_group_id));
+  const usableTickets = (() => {
+    if (!checkoutRevision) return customerTickets;
+    const own = revisionKeepsTicketPay ? [] : checkoutRevision.usedTickets;
+    const ownIds = new Set(own.map(t => t.id));
+    const soldIds = new Set(revisionCancelsSale ? revisionSoldTickets.map(t => t.id) : []);
+    return [...own, ...customerTickets.filter(t => !ownIds.has(t.id))].filter(t => !soldIds.has(t.id));
+  })();
+  const heldPurchaseTickets = usableTickets.filter(t => t.ticket_type === "purchase");
+  const heldPresentTickets = usableTickets.filter(t => t.ticket_type === "present");
   const ticketPayCounts = checkoutPaymentMethods
     .filter(p => p.method === "ticket")
     .reduce((s, p) => ({ purchase: s.purchase + (p.purchaseCount || 0), present: s.present + (p.presentCount || 0) }), { purchase: 0, present: 0 });
@@ -3646,7 +3767,7 @@ const handleAdminQrInput = async (value) => {
   const resolvedPaymentMethods = (() => {
     const used = { purchase: 0, present: 0 };
     return checkoutPaymentMethods.map(p => {
-      if (p.method !== "ticket") return p;
+      if (p.method !== "ticket" || p.carried) return p;
       const purchase = p.purchaseCount || 0;
       const present = p.presentCount || 0;
       const amount = sumTicketFaceValues(heldPurchaseTickets, used.purchase, purchase) + sumTicketFaceValues(heldPresentTickets, used.present, present);
@@ -3655,6 +3776,27 @@ const handleAdminQrInput = async (value) => {
       return { ...p, amount };
     });
   })();
+
+  // 引き継いだ金券払いをやめて選び直す。元の会計で使った金券の枚数から始める
+  const reselectCarriedTickets = () => {
+    const used = checkoutRevision?.usedTickets || [];
+    const face = used.reduce((sum, t) => sum + (t.face_value || GIFT_TICKET_DEFAULT_FACE_VALUE), 0);
+    const paid = checkoutPaymentMethods.filter(p => p.carried).reduce((sum, p) => sum + p.amount, 0);
+    if (!checkoutRevision?.ticketsKnown || face !== paid) {
+      const why = !checkoutRevision?.ticketsKnown ? "同じ予約に会計が複数あるため、この会計で使った金券を特定できません。" : `元の金券払い${formatPrice(paid)}のうち、使った記録がある金券は${used.length}枚（${formatPrice(face)}）です。残りは紙の金券などです。`;
+      if (!window.confirm(`${why}\n\n選び直して枚数を増やすと、お客様がいまお持ちの金券から引き落とします。\n\n金券払いを選び直しますか？`)) return;
+    }
+    const row = { method: "ticket", amount: 0, purchaseCount: used.filter(t => t.ticket_type === "purchase").length, presentCount: used.filter(t => t.ticket_type === "present").length };
+    setCheckoutPaymentMethods(prev => {
+      const first = prev.findIndex(p => p.carried);
+      return prev.map((p, i) => i === first ? row : p).filter((p, i) => i === first || !p.carried);
+    });
+  };
+  // 引き継いだ金券払いの行を消す（使った金券は、確定したときにお客様へ戻す）
+  const removeCarriedTickets = () => {
+    if (!window.confirm("金券払いをやめると、修正を確定したときに、この会計で使った金券はお客様の保有に戻ります。\n\nよろしいですか？")) return;
+    setCheckoutPaymentMethods(prev => { const rest = prev.filter(p => !p.carried); return rest.length > 0 ? rest : [{ method: "cash", amount: 0 }]; });
+  };
 
   const changePaymentMethodAt = (idx, method) => setCheckoutPaymentMethods(prev => prev.map((p, i) => {
     if (i !== idx) return p;
@@ -3702,6 +3844,138 @@ const handleAdminQrInput = async (value) => {
     }
   };
 
+  // 新しい会計は保存済みで、元の会計を消すところだけが残っているときは、画面を変えられないようにする（変えても保存されないため）
+  const revisionLock = checkoutRevision?.newPaymentId ? { inert: "" } : {};
+
+  // 修正を確定する前の確認。続けてよければ true
+  const confirmRevision = () => {
+    if (revisionCancelsSale) {
+      // 売った金券で払った分を引き継いだまま、その販売だけを取り消すことはできない
+      const soldIds = new Set(revisionSoldTickets.map(t => t.id));
+      if (revisionKeepsTicketPay && checkoutRevision.usedTickets.some(t => soldIds.has(t.id))) {
+        alert("この会計で売った金券を、同じ会計の支払いに使っています。\n\n金券の販売をやめるときは、金券払いの「選び直す」も押して、枚数を直してください。\n会計は変わっていません。");
+        return false;
+      }
+      const elsewhere = revisionSoldTickets.filter(t => t.status === "used" && String(t.booking_id) !== String(checkoutBooking.id)).length;
+      const cancels = revisionSoldTickets.filter(t => t.status !== "cancelled").length - elsewhere;
+      const msg = revisionSoldTickets.length === 0
+        ? "この会計で売った金券を特定できません。明細から販売の行だけを消し、金券はそのまま残します。金券管理の画面で枚数を確認してください。"
+        : `この会計で売った金券のうち、${cancels}枚を取り消します。${elsewhere > 0 ? `\n${elsewhere}枚は、すでに別の会計で使われているため残ります。` : ""}`;
+      if (!window.confirm(`金券の販売の行が消えています。\n\n${msg}\n\nこのまま確定しますか？`)) return false;
+    }
+    const paid = resolvedPaymentMethods.reduce((sum, p) => sum + (p.amount || 0), 0);
+    if (paid !== total && !window.confirm(`支払いの内訳と合計が合っていません。\n\n合計：${formatPrice(total)}\n支払いの内訳：${formatPrice(paid)}\n\nこのまま確定しますか？`)) return false;
+    return true;
+  };
+
+  // 修正の確定。新しい会計をすべて書き終えてから、元の会計を消す。
+  // 途中で失敗したら、新しい方を消して元の会計を残す（会計が無くなる状態を作らない）。
+  // 予約は会計済みのままなので、予約の状態・顧客番号・ポイント特典には触れない。
+  const saveRevision = async (discountReason) => {
+    const rev = checkoutRevision, old = rev.payment, booking = checkoutBooking;
+    const url = `${DB_URL}/rest/v1`;
+    const ok = async (path, init) => {
+      try {
+        const res = await dbFetch(`${url}/${path}`, { headers, ...init });
+        if (!res.ok) { console.error("[会計の修正]", init.method, path, res.status, await res.text().catch(() => "")); return null; }
+        return await res.json().catch(() => []);
+      } catch (e) { console.error("[会計の修正]", init.method, path, e); return null; }
+    };
+    const removePayment = async (id) =>
+      !!(await ok(`payment_items?payment_id=eq.${id}`, { method: "DELETE" }))
+      && !!(await ok(`payment_methods?payment_id=eq.${id}`, { method: "DELETE" }))
+      && !!(await ok(`payments?id=eq.${id}`, { method: "DELETE" }));
+
+    let paymentId = rev.newPaymentId || null; // 前回、元の会計を消すところで止まったときは、続きから行う
+    if (!paymentId) {
+      const still = await fetchJsonArray(`${url}/payments?id=eq.${old.id}&select=id`, headers, "会計の修正：元の会計の確認");
+      if (!still || still.length !== 1) {
+        alert(still ? "元の会計が見つかりません。別の端末で取り消されたか、修正された可能性があります。\n何も変更していません。一覧を開き直してください。" : "元の会計を確認できませんでした。何も変更していません。\n通信状態を確認して、もう一度お試しください。");
+        return;
+      }
+      // 前回の作りかけを消せていなければ、先に片づける。片づけられないうちは新しく作らない
+      if (rev.leftoverPaymentId && !(await removePayment(rev.leftoverPaymentId))) {
+        alert("前回の保存で作りかけになった会計を、まだ消せていません。元の会計はそのまま残っています。\n\nこの画面を閉じずに、通信状態を確認して、もう一度「修正を確定する」を押してください。");
+        return;
+      }
+      // id はこちらで決めて送る。保存はできたのに応答だけが途切れたときも、この id で片づけられるようにするため
+      const newId = crypto.randomUUID();
+      const created = await ok("payments", { method: "POST", body: JSON.stringify({
+        id: newId, store_id: old.store_id, customer_id: old.customer_id, booking_id: old.booking_id,
+        sales_date: checkoutSalesDate || booking.booking_date || jstToday(), subtotal, discount: checkoutDiscount, discount_reason: discountReason, total,
+        payment_method: checkoutPaymentMethods.map(p => p.method).join(","), payment_status: old.payment_status || "paid", notes: checkoutNote,
+      }) });
+      paymentId = newId;
+      const methods = resolvedPaymentMethods.filter(pm => pm.amount > 0).map(pm => ({ payment_id: paymentId, method: pm.method, amount: pm.amount }));
+      const written = created?.[0]?.id === newId
+        && !!(await ok("payment_items", { method: "POST", body: JSON.stringify(checkoutItems.map(i => ({ payment_id: paymentId, item_type: i.type, item_name: i.name, price: i.price, quantity: i.quantity }))) }))
+        && (methods.length === 0 || !!(await ok("payment_methods", { method: "POST", body: JSON.stringify(methods) })));
+      if (!written) {
+        const cleaned = await removePayment(newId);
+        setCheckoutRevision({ ...rev, leftoverPaymentId: cleaned ? null : newId });
+        alert(cleaned
+          ? "修正を保存できませんでした。元の会計はそのまま残っています。\n\n通信状態を確認して、もう一度お試しください。"
+          : "修正を保存できませんでした。元の会計はそのまま残っています。\n\n⚠️ 作りかけの会計が残り、二重に計上されている可能性があります。\nこの画面を閉じずに、通信状態を確認して、もう一度「修正を確定する」を押してください（作りかけを消してから保存し直します）。");
+        return;
+      }
+    }
+    if (!(await removePayment(old.id))) {
+      setCheckoutRevision({ ...rev, newPaymentId: paymentId });
+      alert("新しい会計は保存しましたが、元の会計を消せませんでした。いまは二重に計上されています。\n\nこの画面を閉じずに、通信状態を確認して、もう一度「修正を確定する」を押してください（続きから行います）。");
+      return;
+    }
+
+    // ── 金券：変わった分だけ動かす ──
+    const problems = [];
+    const usedIds = new Set(rev.usedTickets.map(t => t.id));
+    const targets = [...heldPurchaseTickets.slice(0, ticketPayCounts.purchase), ...heldPresentTickets.slice(0, ticketPayCounts.present)];
+    const targetIds = new Set(targets.map(t => t.id));
+    const release = revisionKeepsTicketPay ? [] : rev.usedTickets.filter(t => !targetIds.has(t.id)); // お客様へ戻す
+    const use = targets.filter(t => !usedIds.has(t.id));                                              // 新しく引き落とす
+    const releaseIds = new Set(release.map(t => t.id));
+    const cancel = revisionCancelsSale ? revisionSoldTickets.filter(t => t.status === "active" || releaseIds.has(t.id)) : []; // 販売を取り消す
+    const cancelIds = new Set(cancel.map(t => t.id));
+    const inIds = (list) => `gift_tickets?id=in.(${list.map(t => t.id).join(",")})`;
+    if (release.length + use.length + cancel.length > 0 || ticketOverCounts.purchase + ticketOverCounts.present > 0) {
+      const before = await captureGiftTicketState(booking.customer_id);
+      const back = release.filter(t => !cancelIds.has(t.id));
+      if (back.length > 0 && !(await ok(inIds(back), { method: "PATCH", body: JSON.stringify({ status: "active", used_at: null, booking_id: null }) }))) problems.push(`使った金券${back.length}枚をお客様へ戻す`);
+      // 開いたあとに別の会計で使われた金券まで消さない・引き落とさないよう、いまの状態も条件に入れる
+      if (cancel.length > 0) {
+        const gone = await ok(`${inIds(cancel)}&or=(status.eq.active,booking_id.eq.${booking.id})`, { method: "DELETE" });
+        if (gone?.length !== cancel.length) problems.push(`売った金券${cancel.length}枚の取り消し（${gone?.length ?? 0}枚だけ完了）`);
+      }
+      if (use.length > 0) {
+        const taken = await ok(`${inIds(use)}&status=eq.active`, { method: "PATCH", body: JSON.stringify({ status: "used", used_at: new Date().toISOString(), booking_id: booking.id }) });
+        if (taken?.length !== use.length) problems.push(`金券${use.length}枚の引き落とし（${taken?.length ?? 0}枚だけ完了）`);
+      }
+      const after = await captureGiftTicketState(booking.customer_id);
+      await logGiftTicketAction("payment_revise", booking.customer_id, before, {
+        ...(after || {}),
+        payment_revise: {
+          old_payment_id: old.id, payment_id: paymentId, booking_id: booking.id, old_total: old.total, total,
+          returned: back.length, cancelled: cancel.length, used: use.length,
+          unregistered: { purchase: ticketOverCounts.purchase, present: ticketOverCounts.present }, problems,
+        },
+      });
+      if (booking.customer_id) await fetchCustomerTickets(booking.customer_id);
+    }
+    // ── ポイント：対象かどうかが変わったときだけ動かす ──
+    const hasPoint = isPointEligibleItems(checkoutItems);
+    if (booking.customer_id && hasPoint !== rev.hadPoint) {
+      const cust = await fetchJsonArray(`${url}/customers?id=eq.${booking.customer_id}&select=points`, headers, "会計の修正：ポイント");
+      const points = cust?.[0] ? Math.max(0, (cust[0].points || 0) + (hasPoint ? 1 : -1)) : null;
+      if (points === null || !(await ok(`customers?id=eq.${booking.customer_id}`, { method: "PATCH", body: JSON.stringify({ points }) }))) problems.push(hasPoint ? "ポイントを1つ足す" : "ポイントを1つ戻す");
+      else if (hasPoint && points % 20 === 0) alert(`${points}Pになりました。修正では特典の金券を自動で発行しません。\n金券の履歴を確認し、未発行であれば手動で1枚プレゼントしてください。`);
+    }
+    if (problems.length > 0) alert(`⚠️ 会計の修正は保存しましたが、次の処理が終わっていません。\n\n・${problems.join("\n・")}\n\n金券管理・顧客の画面で確認して、手で直してください。`);
+    setCheckoutResult({ paymentId, total, subtotal, discount: checkoutDiscount, discountReason, paymentMethod: checkoutPaymentMethods.map(p => p.method).join(","), customerName: booking.customers?.name || "お客様", items: checkoutItems });
+    setCheckoutRevision(null);
+    setCheckoutComplete(true);
+    fetchTodayBookings(checkoutListDate);
+    fetchCompletedBookings(checkoutListDate);
+  };
+
   const savePayment = async () => {
     if (isSavingPayment) return;
     // 明細（payment_items）が0件の会計は確定させない（合計0円そのものは割引で起こり得るので止めない）
@@ -3726,6 +4000,7 @@ const handleAdminQrInput = async (value) => {
     if (unissued.length > 0) {
       if (!window.confirm(`次の金券は、まだ発行し直していません。\n\n${unissued.map(i => `・${i.name}`).join("\n")}\n\n修正のときに金券は取り消されています。発行し直すときは「キャンセル」を押し、「販売して発行」を押してください（明細は増えません）。\n\nお客様の金券が残っている場合だけ、このまま確定してください。確定しますか？`)) return;
     }
+    if (checkoutRevision && !confirmRevision()) return;
     // 値引きがないときは、理由の欄が画面から隠れているので、残っている文字を保存しない
     const discountReason = checkoutDiscount > 0 ? checkoutDiscountReason.trim() : "";
     // 理由のない値引きは、あとから何の値引きか分からなくなるため確認する（必須にはしない）
@@ -3755,6 +4030,7 @@ const handleAdminQrInput = async (value) => {
         return;
       }
     }
+    if (checkoutRevision) { await saveRevision(discountReason); return; }
     const paymentRes = await dbFetch(`${DB_URL}/rest/v1/payments`, {
       method: "POST", headers,
       body: JSON.stringify({ store_id: currentStore.id, customer_id: checkoutBooking?.customer_id || null, booking_id: checkoutBooking?.id || null, sales_date: checkoutSalesDate || checkoutBooking?.booking_date || jstToday(), subtotal, discount: checkoutDiscount, discount_reason: discountReason, total, payment_method: checkoutPaymentMethods.map(p => p.method).join(","), payment_status: "paid", notes: checkoutNote }),
@@ -3876,8 +4152,8 @@ const handleAdminQrInput = async (value) => {
     }
     setCheckoutResult({ paymentId, total, subtotal, discount: checkoutDiscount, discountReason, paymentMethod: checkoutPaymentMethods.map(p => p.method).join(","), customerName: checkoutBooking?.customers?.name || "お客様", items: checkoutItems });
     setCheckoutComplete(true);
-    fetchTodayBookings();
-    fetchCompletedBookings();
+    fetchTodayBookings(checkoutListDate);
+    fetchCompletedBookings(checkoutListDate);
     // 会計が登録できたときだけ顧客番号を付ける。店舗は上で登録した会計の store_id と同じもの。
     // 採番が遅い・失敗するときも会計の完了を待たせないよう、await しない（例外は関数の中で処理する）。
     if (paymentId && checkoutBooking?.customer_id) {
@@ -6221,7 +6497,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
               <div>
                 <h2 style={{ fontSize: 18, fontWeight: 700, color: "#3a5a3a", marginBottom: 8 }}>会計</h2>
                 <div style={{ marginBottom: 16 }}>
-                  <input type="date" defaultValue={formatDate(new Date())} onChange={e => { fetchTodayBookings(e.target.value); fetchCompletedBookings(e.target.value); }} style={{ padding: "10px 16px", borderRadius: 12, border: "2px solid #e8ddd0", fontSize: 14, color: "#3a5a3a" }} />
+                  <input type="date" defaultValue={checkoutListDate || formatDate(new Date())} onChange={e => { setCheckoutListDate(e.target.value || null); fetchTodayBookings(e.target.value); fetchCompletedBookings(e.target.value); }} style={{ padding: "10px 16px", borderRadius: 12, border: "2px solid #e8ddd0", fontSize: 14, color: "#3a5a3a" }} />
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                   {todayBookings.length === 0 && <div style={{ textAlign: "center", padding: 40, color: "#aaa", background: "white", borderRadius: 16 }}>予約がありません</div>}
@@ -6261,7 +6537,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                                 {selectedCompletedPayment?.id === b.id ? "閉じる" : "詳細"}
                               </button>
                               {!b.noBooking && (
-                                <button onClick={() => revertPayment(b)}
+                                <button onClick={() => REVISE_WITHOUT_CANCEL ? openRevision(b) : revertPayment(b, { reopen: true })}
                                   style={{ padding: "8px 14px", borderRadius: 10, border: "2px solid #e07070", background: "white", color: "#e07070", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
                                   修正
                                 </button>
@@ -6321,8 +6597,26 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
             ) : (
               <div style={{ display: "flex", gap: 24, flexWrap: "wrap" }}>
                 <div style={{ flex: 1, minWidth: 300 }}>
-                  <div style={{ background: "white", borderRadius: 16, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)", marginBottom: 16 }}>
-                    <div style={{ fontSize: 16, fontWeight: 700, color: "#3a5a3a", marginBottom: 16 }}>{checkoutBooking.customers?.name || "お客様"} 様の会計</div>
+                  <div {...revisionLock} style={{ background: "white", borderRadius: 16, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)", marginBottom: 16 }}>
+                    <div style={{ fontSize: 16, fontWeight: 700, color: "#3a5a3a", marginBottom: 16 }}>{checkoutBooking.customers?.name || "お客様"} 様の会計{checkoutRevision ? "（修正）" : ""}</div>
+                    {checkoutRevision && (() => {
+                      const before = checkoutRevision.payment.total || 0;
+                      return (
+                        <div style={{ marginBottom: 16, padding: "12px 14px", borderRadius: 12, background: "#eef4fb", border: "1px solid #c8daf0", fontSize: 12, color: "#35557a", lineHeight: 1.7 }}>
+                          {checkoutRevision.newPaymentId
+                            ? <div style={{ fontWeight: 700, color: "#c62828" }}>⚠️ 新しい会計は保存しましたが、元の会計がまだ残っています。内容は変えられません。下の「修正を確定する」をもう一度押してください。直したいことがあれば、そのあとでもう一度「修正」を開いてください。</div>
+                            : checkoutRevision.leftoverPaymentId
+                              ? <div style={{ fontWeight: 700, color: "#c62828" }}>⚠️ 保存に失敗し、作りかけの会計が残っている可能性があります。下の「修正を確定する」をもう一度押してください。</div>
+                              : <div style={{ fontWeight: 700 }}>確定するまで、元の会計は変わりません。「戻る」でやめられます。</div>}
+                          <div>金券（使用・販売・プレゼント）は、元の会計のまま引き継いでいます。</div>
+                          <div style={{ marginTop: 4, fontWeight: 700, color: before === total ? "#35557a" : "#c62828" }}>元の合計 {formatPrice(before)}{before === total ? "" : ` → いまの合計 ${formatPrice(total)}`}</div>
+                          <button onClick={() => revertPayment({ ...checkoutBooking, payment: checkoutRevision.payment, paymentItems: checkoutRevision.items, salesDate: paymentSalesDate(checkoutRevision.payment) })} disabled={isSavingPayment || !!checkoutRevision.newPaymentId || !!checkoutRevision.leftoverPaymentId}
+                            style={{ marginTop: 8, padding: "6px 12px", borderRadius: 8, border: "1px solid #e07070", background: "white", color: "#c05050", fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
+                            会計を取り消して、会計前に戻す
+                          </button>
+                        </div>
+                      );
+                    })()}
                     {(() => {
                       // 売上計上日：日報・会計一覧はこの日付で集計される
                       const bookingDate = checkoutBooking.booking_date || "";
@@ -6424,7 +6718,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                       </div>
                     </div>
                   </div>
-                  <div style={{ background: "white", borderRadius: 16, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)", marginBottom: 16 }}>
+                  <div {...revisionLock} style={{ background: "white", borderRadius: 16, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)", marginBottom: 16 }}>
                     <div style={{ fontSize: 14, fontWeight: 700, color: "#3a5a3a", marginBottom: 12 }}>支払い方法</div>
                     {resolvedPaymentMethods.map((pm, idx) => {
                       const isTicket = pm.method === "ticket";
@@ -6433,6 +6727,14 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                         { key: "purchaseCount", type: "purchase", label: "購入金券", color: "#3a7a5a", border: "#b0d8b8", held: heldPurchaseTickets.length },
                         { key: "presentCount", type: "present", label: "プレゼント金券", color: "#c06020", border: "#f0c8a0", held: heldPresentTickets.length },
                       ];
+                      // 修正中：元の会計から引き継いだ金券払い。使った金券も金額もそのまま
+                      if (pm.carried) return (
+                        <div key={idx} style={{ marginBottom: 8, padding: "10px 12px", borderRadius: 10, background: "#f9f6f2", border: "2px solid #e8ddd0", display: "flex", alignItems: "center", gap: 8 }}>
+                          <div style={{ flex: 1, fontSize: 13, fontWeight: 700, color: "#3a5a3a" }}>🎫 ゆらり金券 {formatPrice(pm.amount || 0)}<div style={{ fontSize: 11, fontWeight: 400, color: "#888" }}>元の会計のまま（金券は動きません）</div></div>
+                          <button onClick={reselectCarriedTickets} style={{ padding: "6px 10px", borderRadius: 8, border: "1px solid #b0d8b8", background: "white", color: "#3a7a5a", fontSize: 12, cursor: "pointer" }}>選び直す</button>
+                          <button onClick={removeCarriedTickets} style={{ padding: "6px 10px", borderRadius: 8, border: "none", background: "#f0e8d8", color: "#e07070", cursor: "pointer" }}>✕</button>
+                        </div>
+                      );
                       return (
                       <div key={idx} style={{ marginBottom: 8 }}>
                         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -6507,11 +6809,11 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }`}</sty
                     })()}
                   </div>
                   <div style={{ display: "flex", gap: 12 }}>
-                    <button onClick={() => setCheckoutBooking(null)} style={{ flex: 1, padding: "14px", borderRadius: 14, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>戻る</button>
-                    <button onClick={savePayment} disabled={isSavingPayment} style={{ flex: 2, padding: "14px", borderRadius: 14, border: "none", background: isSavingPayment ? "#aaa" : "linear-gradient(135deg, #5a9e7a, #3a7a5a)", color: "white", fontSize: 15, fontWeight: 700, cursor: isSavingPayment ? "not-allowed" : "pointer" }}>{isSavingPayment ? "処理中..." : "✓ 会計を確定する"}</button>
+                    <button onClick={() => setCheckoutBooking(null)} disabled={isSavingPayment || !!checkoutRevision?.newPaymentId || !!checkoutRevision?.leftoverPaymentId} style={{ flex: 1, padding: "14px", borderRadius: 14, border: "2px solid #e8ddd0", background: "white", color: "#888", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>戻る</button>
+                    <button onClick={savePayment} disabled={isSavingPayment} style={{ flex: 2, padding: "14px", borderRadius: 14, border: "none", background: isSavingPayment ? "#aaa" : "linear-gradient(135deg, #5a9e7a, #3a7a5a)", color: "white", fontSize: 15, fontWeight: 700, cursor: isSavingPayment ? "not-allowed" : "pointer" }}>{isSavingPayment ? "処理中..." : checkoutRevision ? "✓ 修正を確定する" : "✓ 会計を確定する"}</button>
                   </div>
                 </div>
-                <div style={{ width: 280, display: "flex", flexDirection: "column", gap: 16 }}>
+                <div {...revisionLock} style={{ width: 280, display: "flex", flexDirection: "column", gap: 16 }}>
                   <div style={{ background: "white", borderRadius: 16, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)" }}>
                     <div style={{ fontSize: 14, fontWeight: 700, color: "#3a5a3a", marginBottom: 12 }}>➕ サブメニューを追加</div>
                     {subMenus.filter(s => s.is_active).length === 0 ? (
