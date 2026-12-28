@@ -12,6 +12,11 @@ export const dynamic = "force-dynamic";
 //   ・記録は予約の邪魔をしてはいけないので、設定不備や書き込み失敗でもエラーにしない（記録は諦めてログだけ残す）
 //   ・返すのは { ok: true } だけ（件数などは返さない）
 const KINDS = ["arrive", "done"];
+// /first だけの、画面ごとの記録（意味は src/app/src/page.js の sendFirstStep の説明を参照）。
+// 種類を足すときは、form_events.kind の制約（sql/2026-12-form-events-first-steps.sql）もそろえること
+const FIRST_STEP_KINDS = [
+  "step_line_tap", "step_email_tap", "step_terms", "step_store", "step_menu", "step_slot", "step_profile", "step_confirm",
+];
 const ok = () => NextResponse.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
 const bad = () => NextResponse.json({ error: "invalid" }, { status: 400 });
 
@@ -25,7 +30,7 @@ export async function POST(request) {
     return bad();
   }
   const { kind, session_key: sessionKey, route } = body || {};
-  if (!KINDS.includes(kind)) return bad();
+  if (!KINDS.includes(kind) && !(route === "/first" && FIRST_STEP_KINDS.includes(kind))) return bad();
   if (typeof sessionKey !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(sessionKey)) return bad();
   if (typeof route !== "string" || route.length > 128) return bad();
 
