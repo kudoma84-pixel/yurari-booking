@@ -1263,7 +1263,7 @@ function AppInner({ entry = "src" }) {
             <div style={{ background: "rgba(255,255,255,0.9)", borderRadius: 12, padding: "10px 24px", marginBottom: 20 }}>
               <div style={{ fontSize: 13, fontWeight: 700 }}>
                 <span style={{ color: "#4285f4" }}>G</span><span style={{ color: "#ea4335" }}>o</span><span style={{ color: "#fbbc05" }}>o</span><span style={{ color: "#4285f4" }}>g</span><span style={{ color: "#34a853" }}>l</span><span style={{ color: "#ea4335" }}>e</span>
-                　口コミ評価　<span style={{ fontSize: 20, color: ORANGE, fontWeight: 900 }}>4.9</span>
+                　口コミ評価　<span style={{ fontSize: 20, color: ORANGE, fontWeight: 900 }}>4.8</span>
               </div>
               <div style={{ fontSize: 11, color: "#666", marginTop: 2 }}>多数のお喜びの声を頂いております！</div>
             </div>
@@ -1272,19 +1272,21 @@ function AppInner({ entry = "src" }) {
             </button>
           </div>
         </div>
-        <div style={{ background: GREEN, padding: "16px 20px" }}>
-          <div style={{ maxWidth: 640, margin: "0 auto", display: "grid", gridTemplateColumns: "1fr", gap: 12 }}>
-            <a href="https://seitai-yurari.com" target="_blank" rel="noopener noreferrer" style={{ background: "rgba(255,255,255,0.1)", borderRadius: 12, padding: "12px 16px", textDecoration: "none" }}>
+        <div style={{ background: GREEN, padding: "10px 20px" }}>
+          <div style={{ maxWidth: 640, margin: "0 auto", display: "grid", gridTemplateColumns: "1fr", gap: 8 }}>
+            <a href="https://seitai-yurari.com" target="_blank" rel="noopener noreferrer" style={{ background: "rgba(255,255,255,0.1)", borderRadius: 12, padding: "8px 16px", textDecoration: "none" }}>
               <div style={{ fontSize: 14, fontWeight: 700, color: "white", marginBottom: 4 }}>整体院癒楽里　南浦和本院</div>
               <div style={{ fontSize: 11, color: "rgba(255,255,255,0.8)", marginBottom: 2 }}>〒336-0025　埼玉県さいたま市南区文蔵2-17-6</div>
               <div style={{ fontSize: 12, color: "rgba(255,255,255,0.9)", marginBottom: 2 }}>📞 048-762-8333</div>
-              <div style={{ fontSize: 11, color: "rgba(255,255,255,0.8)" }}>⏱ 10:00〜19:30　定休日：日曜日・月曜日</div>
+              <div style={{ fontSize: 11, color: "rgba(255,255,255,0.8)", marginBottom: 2 }}>⏱ 10:00〜13:30／15:00〜19:30</div>
+              <div style={{ fontSize: 11, color: "rgba(255,255,255,0.8)" }}>定休日：日曜日・月曜日・木曜日</div>
             </a>
-            <a href="https://seitai-yurari-kitatoda.com" target="_blank" rel="noopener noreferrer" style={{ background: "rgba(255,255,255,0.1)", borderRadius: 12, padding: "12px 16px", textDecoration: "none" }}>
+            <a href="https://seitai-yurari-kitatoda.com" target="_blank" rel="noopener noreferrer" style={{ background: "rgba(255,255,255,0.1)", borderRadius: 12, padding: "8px 16px", textDecoration: "none" }}>
               <div style={{ fontSize: 14, fontWeight: 700, color: "white", marginBottom: 4 }}>整体院癒楽里　戸田院</div>
               <div style={{ fontSize: 11, color: "rgba(255,255,255,0.8)", marginBottom: 2 }}>〒335-0021　埼玉県戸田市新曽736-1</div>
               <div style={{ fontSize: 12, color: "rgba(255,255,255,0.9)", marginBottom: 2 }}>📞 048-287-3318</div>
-              <div style={{ fontSize: 11, color: "rgba(255,255,255,0.8)" }}>⏱ 10:00〜19:30　定休日：日曜日・月曜日</div>
+              <div style={{ fontSize: 11, color: "rgba(255,255,255,0.8)", marginBottom: 2 }}>⏱ 10:00〜13:30／15:00〜19:30</div>
+              <div style={{ fontSize: 11, color: "rgba(255,255,255,0.8)" }}>定休日：月曜日（日曜日・木曜日は隔週休診）</div>
             </a>
           </div>
         </div>
