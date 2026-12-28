@@ -3913,7 +3913,7 @@ const handleAdminQrInput = async (value) => {
       return null;
     }
     // この予約の会計がすでにあれば、新しく作らない（保存のあとで画面を閉じた・別の端末で会計した、など）
-    const existing = await fetchJsonArray(`${DB_URL}/rest/v1/payments?booking_id=eq.${booking.id}&select=id,total,sales_date,created_at,payment_method&order=created_at.asc`, headers, "会計：保存済みの会計の確認");
+    const existing = await fetchJsonArray(`${DB_URL}/rest/v1/payments?booking_id=eq.${booking.id}&select=id,store_id,total,sales_date,created_at,payment_method&order=created_at.asc`, headers, "会計：保存済みの会計の確認");
     if (existing === null) {
       alert("この予約の会計がすでに保存されていないかを、確認できませんでした。会計は確定していません。\n\n通信状態を確認して、もう一度「会計を確定する」を押してください。");
       return null;
@@ -3929,6 +3929,8 @@ const handleAdminQrInput = async (value) => {
       setCheckoutBooking(null);
       fetchTodayBookings(checkoutListDate);
       fetchCompletedBookings(checkoutListDate);
+      // 会計を保存したときに番号を付けられていないことがあるので、ここでも付ける（すでに番号がある方は変わらない）。店舗は保存済みの会計のもの
+      if (booking.customer_id) assignCustomerNumberAfterPayment(booking.customer_id, existing[0].store_id || currentStore.id, existing[0].id);
       return null;
     }
     // id はこちらで決めて送る。保存はできたのに応答だけが途切れたときも、この id で片づけられるようにするため
