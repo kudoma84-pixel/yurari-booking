@@ -143,6 +143,26 @@ function sendFormEvent(kind, route = FORM_ROUTE) {
   }
 }
 
+// ── /first の画面ごとの記録 ──
+// どの画面でやめたかを数えるため、/first でその画面に初めて着いたときに1回だけ送る（送り方・失敗時の扱いは sendFormEvent と同じ）。
+// お客様の入力内容（店舗・メニュー・日時・お名前など）は送らない。
+//   step_line_tap / step_email_tap … ①で「LINEで登録する」／「メールで登録する」を選んだ（LINEアプリ内の自動通過も step_line_tap に入る）
+//   step_terms → step_store → step_menu → step_slot → step_profile → step_confirm … その画面に着いた
+// 読み方：LINEを選ぶとLINEアプリに移って別のセッションになることがある。step_line_tap だけあって step_terms が無いセッションは、
+// 「やめた」と「LINEアプリに移った」の両方を含む。LINEで照合できた既存の方は step_profile を通らない。
+// 止めるときは false にする（arrive・done の記録はそのまま残る）。
+const FIRST_STEP_LOG_ENABLED = true;
+const FIRST_BOOKING_STEP_KINDS = ["step_store", "step_menu", "step_slot", "step_confirm"]; // 予約画面の step（0〜3）の順
+function firstStepKind(screen, step) {
+  if (screen === "terms") return "step_terms";
+  if (screen === "register") return "step_profile";
+  if (screen === "booking") return FIRST_BOOKING_STEP_KINDS[step] || null;
+  return null;
+}
+function sendFirstStep(kind) {
+  if (FIRST_STEP_LOG_ENABLED && kind) sendFormEvent(kind, FIRST_ROUTE);
+}
+
 // entry：入口の違いだけを分ける（予約フォーム本体は /src と /first で共通）。
 //   "src"   … 従来の入口 /src。トップ画面（店舗案内つきの大きな画像）から始まる。今までと同じ動き
 //   "first" … 初めての方の入口 /first（HP の /reserve/「初めての方」から来る）。トップ画面は出さず、
@@ -368,6 +388,8 @@ function AppInner({ entry = "src" }) {
   }, [screen]);
   const [notificationMethod, setNotificationMethod] = useState(null);
   const [step, setStep] = useState(0);
+  // /first の画面ごとの記録（投げっぱなし。sendFirstStep の説明を参照）
+  useEffect(() => { if (isFirst && !changeBookingId) sendFirstStep(firstStepKind(screen, step)); }, [screen, step]);
   const [store, setStore] = useState(null);
   const [course, setCourse] = useState(null);
   const [courseCategory, setCourseCategory] = useState(null);
@@ -771,6 +793,7 @@ function AppInner({ entry = "src" }) {
   };
 
   const handleAuthSelect = (method) => {
+    if (isFirst) sendFirstStep(method === "line" ? "step_line_tap" : "step_email_tap");
     authStartedRef.current = true; // /first のLIFF自動通過と二重に進めないための印（自動通過の判定でだけ使う）
     localStorage.removeItem('yurari_customer_id');
     localStorage.removeItem('yurari_login_expire');
